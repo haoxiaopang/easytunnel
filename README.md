@@ -303,9 +303,10 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前已经具备最小默认路由切换与 relay 保底路由基础，但还没有完成更稳健的回滚与恢复。
 4. 当前 Linux exit 节点只实现了最小 forwarding 和 `MASQUERADE`，尚未覆盖更细的 FORWARD 规则治理与异常恢复。
-5. 当前没有实现 Windows Wintun。
-6. 当前没有 systemd service 或 Windows service 集成。
-7. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点真实出网路径。
+5. 当前 relay 虽然已经会在启动和重同步时清理自己管理的 exit 策略路由，但因为仍是“单 relay WireGuard 设备 + peer AllowedIPs 分流”的最小模型，所以同一时间只支持一个被激活的 exit 节点；如果不同客户端同时选择不同 exit 节点，控制面会明确拒绝。
+6. 当前没有实现 Windows Wintun。
+7. 当前没有 systemd service 或 Windows service 集成。
+8. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点真实出网路径。
 
 ## 最小联调脚本
 
@@ -370,6 +371,8 @@ sudo bash scripts/exit-node-lab.sh --keep
 注意：这个脚本现在验证的是“出口节点控制面选择 + 客户端默认路由切换 + exit 节点 forwarding/NAT + 真实 HTTP 出网路径”。
 
 这里的“公网”仍然是单机实验里的独立 namespace，而不是真实互联网，因此它验证的是数据路径正确性，而不是第三方公网可达性或外部站点稳定性。
+
+当前还要注意一个实现边界：这个脚本验证的是“单个被激活 exit 节点”的真实出网路径。对于“多个不同 exit 节点同时被不同客户端选中”的场景，当前控制面会直接拒绝，因为 relay 还没有实现多出口并发分流所需的更完整数据面模型。
 
 ## 开发路线
 

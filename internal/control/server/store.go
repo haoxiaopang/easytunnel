@@ -20,6 +20,7 @@ var (
 	ErrInvalidPlatform         = errors.New("invalid platform")
 	ErrUnsupportedPlatformRole = errors.New("unsupported platform and role combination")
 	ErrExitNodeNotFound        = errors.New("selected exit node not found")
+	ErrExitNodeConflict        = errors.New("multiple different exit nodes are not supported by the current relay")
 )
 
 type Store struct {
@@ -316,6 +317,13 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 	if exitNode.Platform != model.PlatformLinux || !exitNode.AdvertiseExitNode {
 		return nil, ErrExitNodeNotFound
 	}
+	conflict, err := s.hasConflictingExitSelection(nodeID, req.ExitNodeID)
+	if err != nil {
+		return nil, err
+	}
+	if conflict {
+		return nil, ErrExitNodeConflict
+	}
 
 	version, err := s.upsertExitSelection(nodeID, req.ExitNodeID, true)
 	if err != nil {
@@ -328,6 +336,9 @@ func (s *Store) RelayPeers() ([]RelayPeer, error) {
 	activeExitNodes, err := s.activeExitNodes()
 	if err != nil {
 		return nil, err
+	}
+	if len(activeExitNodes) > 1 {
+		return nil, ErrExitNodeConflict
 	}
 
 	rows, err := s.db.Query(`
@@ -356,6 +367,14 @@ ORDER BY name ASC
 }
 
 func (s *Store) RelayExitSelections() ([]RelayExitSelection, error) {
+	activeExitNodes, err := s.activeExitNodes()
+	if err != nil {
+		return nil, err
+	}
+	if len(activeExitNodes) > 1 {
+		return nil, ErrExitNodeConflict
+	}
+
 	rows, err := s.db.Query(`
 SELECT c.id, c.virtual_ip, sel.exit_node_id
 FROM exit_node_selections sel
@@ -399,6 +418,24 @@ WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != ''
 		active[exitNodeID] = struct{}{}
 	}
 	return active, rows.Err()
+}
+
+func (s *Store) hasConflictingExitSelection(nodeID, exitNodeID string) (bool, error) {
+	row := s.db.QueryRow(`
+SELECT 1
+FROM exit_node_selections
+WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != '' AND client_node_id != ? AND exit_node_id != ?
+LIMIT 1
+`, nodeID, exitNodeID)
+	var exists int
+	err := row.Scan(&exists)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
 }
 
 func (s *Store) getNode(nodeID string) (*model.Node, error) {

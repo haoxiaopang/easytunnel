@@ -25,6 +25,11 @@ type RelayManager struct {
 	closed     bool
 }
 
+const (
+	relayExitTableMin = 20000
+	relayExitTableMax = 20255
+)
+
 type relayExitRoute struct {
 	SourceCIDR string
 	Table      int
@@ -175,11 +180,12 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 }
 
 func (m *RelayManager) syncExitRoutesLocked(selections []RelayExitSelection) error {
-	if err := m.clearExitRoutesLocked(); err != nil {
+	if err := m.clearManagedExitRoutesLocked(); err != nil {
 		return err
 	}
 
 	desired := make([]relayExitRoute, 0, len(selections))
+	installed := make([]relayExitRoute, 0, len(selections))
 	for _, selection := range selections {
 		route, err := relayExitRouteForClient(selection.ClientVirtualIP)
 		if err != nil {
@@ -198,18 +204,18 @@ func (m *RelayManager) syncExitRoutesLocked(selections []RelayExitSelection) err
 		defaultRoute := netlink.Route{LinkIndex: 0, Dst: nil, Table: route.Table}
 		link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
 		if err != nil {
+			_ = m.clearManagedExitRoutesLocked()
 			return fmt.Errorf("lookup relay interface %q: %w", m.cfg.RelayInterfaceName, err)
 		}
-		_, defaultCIDR, err := net.ParseCIDR("0.0.0.0/0")
-		if err != nil {
-			return fmt.Errorf("parse relay default route: %w", err)
-		}
+		defaultCIDR := relayDefaultCIDR()
 		defaultRoute.LinkIndex = link.Attrs().Index
 		defaultRoute.Dst = defaultCIDR
 		defaultRoute.Scope = netlink.SCOPE_UNIVERSE
 		if err := netlink.RouteReplace(&defaultRoute); err != nil {
+			_ = m.clearManagedExitRoutesLocked()
 			return fmt.Errorf("install relay default route for %s: %w", selection.ClientVirtualIP, err)
 		}
+		installed = append(installed, route)
 	}
 
 	m.appliedExitRoutes = desired
@@ -224,16 +230,60 @@ func (m *RelayManager) clearExitRoutesLocked() error {
 				return fmt.Errorf("delete policy rule for %s: %w", route.SourceCIDR, delErr)
 			}
 		}
-			_, defaultCIDR, err := net.ParseCIDR("0.0.0.0/0")
-			if err != nil {
-				return fmt.Errorf("parse relay default route: %w", err)
-			}
-			defaultRoute := netlink.Route{Table: route.Table, Dst: defaultCIDR}
+		defaultRoute := netlink.Route{Table: route.Table, Dst: relayDefaultCIDR()}
 		if delErr := netlink.RouteDel(&defaultRoute); delErr != nil && !isNetlinkMissing(delErr) {
 			return fmt.Errorf("delete relay default route for %s: %w", route.SourceCIDR, delErr)
 		}
 	}
 	m.appliedExitRoutes = nil
+	return nil
+}
+
+func (m *RelayManager) clearManagedExitRoutesLocked() error {
+	if err := m.clearManagedRoutesByTableLocked(); err != nil {
+		return err
+	}
+	if err := m.clearManagedRulesLocked(); err != nil {
+		return err
+	}
+	m.appliedExitRoutes = nil
+	return nil
+}
+
+func (m *RelayManager) clearManagedRulesLocked() error {
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
+	if err != nil {
+		return fmt.Errorf("list relay policy rules: %w", err)
+	}
+	for _, rule := range rules {
+		if rule.Table < relayExitTableMin || rule.Table > relayExitTableMax {
+			continue
+		}
+		if rule.Src == nil || !isManagedRelaySource(rule.Src, m.cfg.NetworkCIDR) {
+			continue
+		}
+		copyRule := rule
+		if err := netlink.RuleDel(&copyRule); err != nil && !isNetlinkMissing(err) {
+			return fmt.Errorf("delete managed relay rule table=%d: %w", copyRule.Table, err)
+		}
+	}
+	return nil
+}
+
+func (m *RelayManager) clearManagedRoutesByTableLocked() error {
+	for table := relayExitTableMin; table <= relayExitTableMax; table++ {
+		filter := &netlink.Route{Table: table}
+		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, filter, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return fmt.Errorf("list relay managed routes for table %d: %w", table, err)
+		}
+		for _, route := range routes {
+			copyRoute := route
+			if err := netlink.RouteDel(&copyRoute); err != nil && !isNetlinkMissing(err) {
+				return fmt.Errorf("delete managed relay route table=%d: %w", table, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -271,6 +321,26 @@ func isNetlinkExist(err error) bool {
 
 func isNetlinkMissing(err error) bool {
 	return err != nil && (err.Error() == "no such process" || err.Error() == "file does not exist")
+}
+
+func relayDefaultCIDR() *net.IPNet {
+	_, cidr, _ := net.ParseCIDR("0.0.0.0/0")
+	return cidr
+}
+
+func isManagedRelaySource(src *net.IPNet, networkCIDR string) bool {
+	if src == nil {
+		return false
+	}
+	_, overlayCIDR, err := net.ParseCIDR(networkCIDR)
+	if err != nil || overlayCIDR == nil {
+		return false
+	}
+	ones, bits := src.Mask.Size()
+	if bits != 32 || ones != 32 {
+		return false
+	}
+	return overlayCIDR.Contains(src.IP)
 }
 
 func relayListenPort(endpoint string) (int, error) {

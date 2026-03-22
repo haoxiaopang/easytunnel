@@ -237,7 +237,7 @@ func (s *Server) handleExitSelection(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.store.SetExitNode(nodeID, req)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, ErrExitNodeNotFound) {
+		if errors.Is(err, ErrExitNodeNotFound) || errors.Is(err, ErrExitNodeConflict) {
 			status = http.StatusBadRequest
 		}
 		writeError(w, status, err.Error())
