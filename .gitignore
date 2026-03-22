@@ -1,0 +1,9 @@
+bin/
+*.db
+*.db-shm
+*.db-wal
+*.exe
+*.test
+easytunnel
+easytunnel.key
+easytunnel-state.json

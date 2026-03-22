@@ -1,0 +1,457 @@
+# EasyTunnel
+
+EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不同地域、可访问公网的设备通过固定公网 IP 的 VPS 组成一个覆盖网络，并支持指定网络出口。
+
+一期的核心目标不是完整复刻 Tailscale，而是先稳定实现下面这个能力：
+
+1. Linux 和 Windows 设备可以接入同一个覆盖网络。
+2. 所有节点先通过公网 VPS 中继通信，不做 NAT 穿透。
+3. 设备 A 可以指定设备 B 作为出口节点。
+4. 设备 A 的公网流量可以经设备 B 所在地域出网。
+
+当前项目采用下面的技术路线：
+
+1. Go
+2. wireguard-go 用户态 WireGuard
+3. 配置文件驱动
+4. SQLite 持久化控制面状态
+5. 固定公网 IP 的 VPS 同时承担控制面和中继角色
+
+## 一期范围
+
+已经明确的一期边界如下：
+
+1. 支持 Linux 和 Windows 作为普通客户端接入。
+2. 仅支持 Linux 作为出口节点。
+3. 不做 NAT 穿透，所有数据链路允许先经 VPS 中继。
+4. 使用固定公网 IP 的 VPS。
+5. 使用配置文件管理，不提供 Web UI。
+6. 虚拟网段固定为 10.10.0.0/24。
+
+不在一期范围内的内容包括：
+
+1. P2P 直连和 NAT 穿透
+2. DERP 类优化中继
+3. 移动端支持
+4. ACL 和多租户
+5. Web 管理后台
+6. Split DNS
+7. 多出口策略
+8. 指标监控和可视化控制台
+
+## 当前实现状态
+
+当前仓库已经完成的是控制面和客户端基础骨架，能够支持项目继续向真正的数据面实现推进。
+
+已完成的部分：
+
+1. Go 模块和基础工程结构已经建立。
+2. CLI 入口已经建立，包含 `server`、`agent up`、`genkey` 子命令。
+3. 服务端配置和客户端配置解析已经实现。
+4. 节点、注册、心跳、配置同步、出口节点切换等核心数据模型已经定义。
+5. SQLite 持久化已经接入，支持节点注册、心跳状态、配置版本和出口节点选择。
+6. 控制面最小 REST API 已实现。
+7. agent 端已经具备最小控制链路：本地状态加载、密钥生成或读取、节点注册、拉取配置、发送心跳、保存本地状态。
+8. 示例配置文件已经提供。
+9. 项目当前可以通过 `go build ./...` 编译通过，并能执行 `genkey` 冒烟测试。
+10. 已增加 WireGuard 设备封装、Linux 网络管理器和基础路由管理器。
+11. agent 已经具备“尝试应用配置到 Linux 数据面”的最小路径，在 relay 公钥存在时会开始创建 WireGuard 设备、设置接口地址并安装基础路由。
+
+尚未完成的部分主要集中在真正的数据面和系统集成层：
+
+1. 服务端尚未实现真正的 WireGuard 中继面，因此客户端即便开始创建 WireGuard 设备，也还不能形成真实互通。
+2. Linux 数据面目前只完成最小骨架，尚未覆盖完整回滚、重配置和异常恢复。
+3. Linux 出口节点 forwarding 和 SNAT 逻辑仍未打通到完整工作流。
+4. Windows 的 Wintun 接入仍未实现。
+5. 尚未打通真实的节点间流量转发。
+6. 当前 DNS、服务化运行和稳定性补丁仍未完成。
+
+换句话说，当前项目已经完成“一期控制面骨架”和“agent 基础控制循环”，但还没有完成“一期可用组网”。
+
+## 总体架构
+
+一期采用星型拓扑，而不是完整 mesh。
+
+逻辑结构如下：
+
+1. 控制面负责节点注册、心跳、配置下发、出口节点选择。
+2. VPS 同时承担控制面和 WireGuard 中继角色。
+3. 所有客户端先与 VPS 建立覆盖网隧道。
+4. 客户端之间的流量先经 VPS 转发。
+5. 当客户端启用出口节点时，默认路由被切到覆盖网络，再由目标出口节点执行转发和 NAT。
+
+简化后的流量路径：
+
+1. 普通互访：设备 A -> VPS -> 设备 B
+2. 出口节点出网：设备 A -> VPS -> 设备 B -> 公网
+
+这样设计的原因很直接：
+
+1. 第一阶段复杂度显著更低。
+2. 不需要先解决 NAT 穿透。
+3. 更容易验证控制面、路由和出口节点语义是否正确。
+4. 对当前目标“指定网络出口”没有本质影响。
+
+## 目录结构
+
+当前项目目录按职责分层：
+
+1. [cmd/easytunnel/main.go](cmd/easytunnel/main.go)
+CLI 入口，负责子命令分发。
+
+2. [internal/config/config.go](internal/config/config.go)
+配置文件解析与基础校验。
+
+3. [internal/model/types.go](internal/model/types.go)
+控制面和 agent 共用的数据模型。
+
+4. [internal/control/server/server.go](internal/control/server/server.go)
+控制面 HTTP 服务入口和路由处理。
+
+5. [internal/control/server/store.go](internal/control/server/store.go)
+SQLite 存储、节点注册、心跳、配置版本和出口节点选择逻辑。
+
+6. [internal/control/client/client.go](internal/control/client/client.go)
+agent 调用控制面 API 的客户端封装。
+
+7. [internal/agent/agent.go](internal/agent/agent.go)
+agent 主流程、注册、拉配置、心跳和本地 state 管理。
+
+8. [internal/state/store.go](internal/state/store.go)
+本地状态持久化。
+
+9. [internal/platform/platform.go](internal/platform/platform.go)
+平台抽象接口。
+
+10. [internal/platform/manager_linux.go](internal/platform/manager_linux.go)
+Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding 和 iptables NAT 的最小能力。
+
+11. [internal/route/manager.go](internal/route/manager.go)
+根据控制面返回的路由目标生成并安装系统路由。
+
+12. [internal/wg/device.go](internal/wg/device.go)
+对 wireguard-go 的最小封装，负责创建设备并按 UAPI 配置 peer。
+
+13. [internal/wgkey/key.go](internal/wgkey/key.go)
+本地 X25519 密钥生成与读取。
+
+## 控制面 API
+
+当前已经实现的最小 API 如下：
+
+1. `POST /api/v1/auth/register`
+节点首次注册。
+
+请求体字段：
+
+1. `bootstrap_token`
+2. `node_name`
+3. `platform`
+4. `role`
+5. `wireguard_public_key`
+6. `advertise_exit_node`
+
+响应字段：
+
+1. `node_id`
+2. `auth_token`
+3. `virtual_ip`
+4. `relay_endpoint`
+5. `relay_virtual_ip`
+6. `config_version`
+7. `heartbeat_millis`
+
+2. `POST /api/v1/nodes/{node_id}/heartbeat`
+节点心跳与配置版本同步。
+
+3. `GET /api/v1/config/current`
+拉取当前节点有效配置，支持携带 `version` 做版本比较。
+
+4. `POST /api/v1/exit-node/select`
+设置或取消当前节点的出口节点。
+
+5. `GET /health`
+服务端健康检查。
+
+当前认证方式为一个非常轻量的一期实现：
+
+1. 首次注册使用 bootstrap token。
+2. 注册成功后服务端为节点签发 `auth_token`。
+3. 后续请求通过 `X-Node-ID` 和 `X-Node-Token` 头部鉴权。
+
+这不是最终安全设计，但足够支撑一期原型验证。
+
+## 配置说明
+
+项目当前提供两个示例配置：
+
+1. [server.example.yaml](server.example.yaml)
+2. [client.example.yaml](client.example.yaml)
+
+### 服务端配置
+
+服务端示例字段：
+
+1. `listen_address`
+控制面 HTTP 监听地址。
+
+2. `database_path`
+SQLite 数据库路径。
+
+3. `network_cidr`
+覆盖网 CIDR，目前默认 10.10.0.0/24。
+
+4. `relay_endpoint`
+VPS 的公网中继地址，后续客户端建立 WireGuard 时会依赖它。
+
+5. `relay_public_key`
+VPS 中继 WireGuard 公钥。客户端当前在真正尝试应用数据面配置时依赖这个字段。
+
+6. `relay_virtual_ip`
+VPS 在覆盖网中的虚拟地址，当前默认 10.10.0.1。
+
+7. `bootstrap_tokens`
+允许首次注册使用的 bootstrap token 列表。
+
+8. `heartbeat_interval`
+建议的心跳周期。
+
+9. `heartbeat_timeout`
+服务端判断节点超时的阈值。
+
+### 客户端配置
+
+客户端示例字段：
+
+1. `control_url`
+控制面地址。
+
+2. `node_name`
+节点名称，当前要求唯一。
+
+3. `platform`
+当前支持 `linux` 或 `windows`。
+
+4. `role`
+当前支持 `client` 或 `exit`。
+
+注意：Windows 一期不能作为出口节点，服务端会拒绝这类注册。
+
+5. `state_path`
+本地状态文件路径。
+
+6. `private_key_path`
+本地 WireGuard 私钥路径。
+
+7. `bootstrap_token`
+首次注册使用。
+
+8. `preferred_exit_node`
+保留字段，后续用于指定默认出口节点。
+
+9. `dns_mode`
+当前建议为 `local`。
+
+## 快速开始
+
+下面的步骤适合本地开发或在一台 VPS 上做控制面验证。
+
+### 1. 安装 Go
+
+建议使用 Go 1.23 或更高版本。
+
+当前项目已在 Go 1.26.1 下通过编译测试。
+
+### 2. 准备配置文件
+
+复制示例配置：
+
+```bash
+cp server.example.yaml server.yaml
+cp client.example.yaml client.yaml
+```
+
+根据你的实际环境修改：
+
+1. VPS 公网地址
+2. bootstrap token
+3. 控制面地址
+4. 节点名称
+
+### 3. 安装依赖并编译
+
+```bash
+go mod tidy
+go build ./...
+```
+
+### 4. 生成密钥
+
+```bash
+go run ./cmd/easytunnel genkey
+```
+
+或者直接让 agent 在首次启动时自动生成私钥文件。
+
+### 5. 启动控制面
+
+```bash
+go run ./cmd/easytunnel server -config server.yaml
+```
+
+### 6. 启动 agent
+
+```bash
+go run ./cmd/easytunnel agent up -config client.yaml
+```
+
+当前 agent 会执行这些动作：
+
+1. 加载本地 state
+2. 读取或生成私钥
+3. 计算公钥
+4. 首次注册或恢复已有节点身份
+5. 拉取当前配置
+6. 周期性发送心跳
+
+当服务端配置提供 `relay_public_key` 时，agent 还会尝试：
+
+1. 创建名为 `easytunnel0` 的 WireGuard 设备
+2. 将节点虚拟 IP 绑定到接口
+3. 安装控制面下发的基础路由
+
+注意：这并不意味着当前已经完成真实组网。因为服务端中继面的 WireGuard 配置和转发路径还没有实现，所以这一步目前更接近“数据面基础设施打底”而不是“可用 VPN”。
+
+## 当前已知限制
+
+这些限制在当前版本是已知且预期的：
+
+1. 控制面当前使用 HTTP，尚未接入 TLS。
+2. 当前没有真正创建 WireGuard 设备，也没有真实隧道流量。
+3. 当前的 `config/current` 返回的是控制面视角的目标配置，不会被 agent 真正应用到系统网络层。
+4. 当前没有实现 route manager。
+5. 当前没有实现 Linux forwarding 和 SNAT。
+6. 当前没有实现 Windows Wintun。
+7. 当前没有 systemd service 或 Windows service 集成。
+8. 当前没有完整的自动化测试。
+
+## 开发路线
+
+按当前计划，后续工作大体分为六个切片：
+
+1. Slice A
+配置模型、核心类型、CLI 骨架、state 存储接口。
+
+2. Slice B
+控制面最小实现，包含注册、心跳、配置下发、SQLite 持久化。
+
+3. Slice C
+Linux 客户端最小闭环，完成 WireGuard 设备、虚拟 IP、覆盖网互通。
+
+4. Slice D
+Linux 出口节点能力，完成 forwarding、SNAT、默认路由切换与回滚。
+
+5. Slice E
+Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通。
+
+6. Slice F
+稳定性收尾，补重连、配置重载、重启恢复、故障回滚与验证脚本。
+
+## Todo List
+
+下面的 Todo 以“计划中未实现的功能”为主，同时保留少量已完成项，便于跟踪整体进度。
+
+### 已完成
+
+- [x] 建立 Go 模块、基础目录结构和 CLI 入口
+- [x] 实现服务端和客户端配置解析
+- [x] 定义核心数据模型和控制面基础协议
+- [x] 接入 SQLite，完成节点注册、心跳、配置版本和出口节点选择的最小存储逻辑
+- [x] 实现最小控制面 API
+- [x] 实现 agent 的最小控制循环：本地 state、密钥生成、注册、拉配置、心跳
+- [x] 提供示例配置文件
+- [x] 完成基础编译测试和 `genkey` 冒烟测试
+- [x] 接入 wireguard-go 最小封装，支持客户端侧创建 WireGuard 设备并下发基础 peer 配置
+- [x] 实现 Linux 网络管理器最小骨架，支持接口地址设置、基础路由安装和最小 NAT 能力
+- [x] 实现基础 route manager，将控制面返回的路由应用到 Linux 平台
+
+### 一期未实现
+
+- [ ] 在 agent 中应用控制面下发的 peer 配置，而不只是保存配置版本
+- [ ] 让服务端真正运行 WireGuard 中继面，为客户端提供可互通的真实数据平面
+- [ ] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
+- [ ] 实现 Linux 出口节点默认路由切换时的保底路由，确保到 VPS 公网 IP 的直连不会丢失
+- [ ] 实现 Linux 出口节点 forwarding 能力
+- [ ] 实现 Linux 出口节点 SNAT 和 MASQUERADE 规则
+- [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
+- [ ] 完善 route manager，对路由安装、回滚和变更顺序做统一管理
+- [ ] 实现 DNS 策略抽象，至少支持 `local` 和预留 `override`
+- [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
+- [ ] 接入 Wintun，实现 Windows 普通客户端接入
+- [ ] 实现 Windows 覆盖网路由安装
+- [ ] 验证 Windows 普通客户端通过 Linux 出口节点访问公网
+- [ ] 将 `preferred_exit_node` 配置真正接入 agent 行为
+- [ ] 在 agent 中实现重配置流程，将 `connected -> reconfiguring -> connected` 状态真正落地
+- [ ] 在 agent 中实现控制面不可达时的退避重试逻辑，而不只是简单记录 `disconnected`
+- [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚
+- [ ] 将本地 state 扩展为可保存路由、NAT、DNS 的恢复元数据
+- [ ] 实现控制面节点状态老化逻辑，区分 healthy、unhealthy、stale
+- [ ] 在控制面中补充更完整的配置版本和变更原因记录，而不仅是一个全局递增值
+- [ ] 在控制面中增加更严格的安全模型，替换当前简化的 bootstrap token + auth token 方案
+- [ ] 为服务端增加 TLS 支持，避免明文 HTTP
+- [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
+- [ ] 补充服务端和客户端单元测试
+- [ ] 补充控制面 API 的集成测试
+- [ ] 补充 Linux 客户端组网联调脚本
+- [ ] 补充出口节点场景验证脚本
+- [ ] 补充 Windows 客户端验证清单
+- [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
+- [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
+- [ ] 支持 Linux 上以 systemd 方式运行
+- [ ] 支持 Windows 上以 service 方式运行
+
+### 二期及以后
+
+- [ ] NAT 穿透和 P2P 直连
+- [ ] DERP 类中继优化
+- [ ] Web UI 或可视化控制台
+- [ ] ACL 和多租户能力
+- [ ] 多出口策略和策略路由
+- [ ] Split DNS
+- [ ] 指标监控和运行时观测面板
+- [ ] 更完善的安全模型和密钥轮换
+
+## 验证目标
+
+一期完成时，至少应当验证下面这些结果：
+
+1. 控制面可以为节点分配虚拟 IP。
+2. 两台 Linux 节点可以通过虚拟 IP 互通。
+3. 节点间流量可以经 VPS 中继转发。
+4. Linux 出口节点开启 forwarding 和 NAT 后，另一台客户端可以通过它访问公网。
+5. 启用出口节点后，客户端公网出口 IP 变为目标出口节点所在地域。
+6. Windows 作为普通客户端可以加入网络，并通过 Linux 出口节点访问公网。
+7. 切换默认路由时，到 VPS 的保底路由仍然有效。
+8. agent 重启或控制面短时不可用时，本地状态能恢复到合理状态。
+
+## 风险与注意事项
+
+一期实现中最需要警惕的几个问题：
+
+1. 默认路由切换容易导致控制面自锁。
+2. Linux 上 iptables 和 nftables 环境差异会带来兼容性问题。
+3. Windows 网络栈集成复杂度不低，尤其是 Wintun 和路由管理。
+4. DNS 改写很容易扩大故障面，所以当前默认策略应尽量保守。
+5. 由于一期采用星型中继，VPS 带宽和单点稳定性会成为瓶颈。
+
+## 当前结论
+
+当前仓库已经具备“继续开发一期 MVP”的基础，但还不能视为一个真正可用的 VPN。
+
+更准确地说，它现在是：
+
+1. 一个已经开始工作的控制面原型
+2. 一个具备注册和配置同步基础能力的 agent 原型
+3. 一个尚未完成数据面和出口节点能力的组网项目
+
+后续工作的重心非常明确：先把 Linux 数据面做通，再把 Linux 出口节点做稳，最后补 Windows 普通客户端。

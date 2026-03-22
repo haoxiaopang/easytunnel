@@ -1,0 +1,236 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"easytunnel/internal/config"
+	"easytunnel/internal/model"
+
+	_ "modernc.org/sqlite"
+)
+
+type Server struct {
+	cfg        *config.ServerConfig
+	store      *Store
+	httpServer *http.Server
+}
+
+func New(cfg *config.ServerConfig) (*Server, error) {
+	store, err := OpenStore(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	srv := &Server{cfg: cfg, store: store}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", srv.handleHealth)
+	mux.HandleFunc("/api/v1/auth/register", srv.handleRegister)
+	mux.HandleFunc("/api/v1/nodes/", srv.handleNodes)
+	mux.HandleFunc("/api/v1/config/current", srv.handleCurrentConfig)
+	mux.HandleFunc("/api/v1/exit-node/select", srv.handleExitSelection)
+
+	srv.httpServer = &http.Server{
+		Addr:    cfg.ListenAddress,
+		Handler: loggingMiddleware(mux),
+	}
+
+	return srv, nil
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return s.httpServer.Shutdown(shutdownCtx)
+	case err := <-errCh:
+		return err
+	}
+}
+
+func (s *Server) Close() error {
+	if s.store != nil {
+		return s.store.Close()
+	}
+	return nil
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var req model.RegisterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode request: %v", err))
+		return
+	}
+
+	resp, err := s.store.RegisterNode(req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrInvalidBootstrapToken) || errors.Is(err, ErrInvalidRole) || errors.Is(err, ErrInvalidPlatform) || errors.Is(err, ErrUnsupportedPlatformRole) {
+			status = http.StatusBadRequest
+		}
+		if errors.Is(err, ErrNodeAlreadyExists) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+
+	resp.HeartbeatMillis = s.cfg.HeartbeatInterval.Milliseconds()
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 2 || parts[1] != "heartbeat" {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	nodeID := parts[0]
+	if err := s.authenticate(r, nodeID); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	var req model.HeartbeatRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode request: %v", err))
+		return
+	}
+
+	resp, err := s.store.UpdateHeartbeat(nodeID, req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp.NextHeartbeatMillis = s.cfg.HeartbeatInterval.Milliseconds()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCurrentConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	nodeID := r.Header.Get("X-Node-ID")
+	if err := s.authenticate(r, nodeID); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	version, _ := strconv.ParseInt(r.URL.Query().Get("version"), 10, 64)
+	configSnapshot, changed, err := s.store.CurrentConfig(nodeID, version)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, sql.ErrNoRows) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	if !changed {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	writeJSON(w, http.StatusOK, configSnapshot)
+}
+
+func (s *Server) handleExitSelection(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	nodeID := r.Header.Get("X-Node-ID")
+	if err := s.authenticate(r, nodeID); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	var req model.ExitNodeSelectionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode request: %v", err))
+		return
+	}
+
+	resp, err := s.store.SetExitNode(nodeID, req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrExitNodeNotFound) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) authenticate(r *http.Request, nodeID string) error {
+	if nodeID == "" {
+		return fmt.Errorf("missing node id")
+	}
+	token := r.Header.Get("X-Node-Token")
+	if token == "" {
+		return fmt.Errorf("missing node token")
+	}
+	if ok, err := s.store.AuthenticateNode(nodeID, token); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("invalid node credentials")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if remoteIP == "" {
+			remoteIP = r.RemoteAddr
+		}
+		log.Printf("%s %s from %s", r.Method, r.URL.Path, remoteIP)
+		next.ServeHTTP(w, r)
+	})
+}

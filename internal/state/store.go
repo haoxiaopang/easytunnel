@@ -1,0 +1,65 @@
+package state
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+type LocalState struct {
+	NodeID                   string `json:"node_id"`
+	AuthToken                string `json:"auth_token"`
+	VirtualIP                string `json:"virtual_ip"`
+	LastAppliedConfigVersion int64  `json:"last_applied_config_version"`
+	SelectedExitNodeID       string `json:"selected_exit_node_id,omitempty"`
+	PrivateKeyPath           string `json:"private_key_path,omitempty"`
+}
+
+type Store struct {
+	path string
+	mu   sync.Mutex
+}
+
+func New(path string) *Store {
+	return &Store{path: path}
+}
+
+func (s *Store) Load() (*LocalState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &LocalState{}, nil
+		}
+		return nil, fmt.Errorf("read state: %w", err)
+	}
+
+	var local LocalState
+	if err := json.Unmarshal(data, &local); err != nil {
+		return nil, fmt.Errorf("parse state: %w", err)
+	}
+	return &local, nil
+}
+
+func (s *Store) Save(local *LocalState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil && filepath.Dir(s.path) != "." {
+		return fmt.Errorf("create state dir: %w", err)
+	}
+
+	data, err := json.MarshalIndent(local, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+
+	if err := os.WriteFile(s.path, data, 0o600); err != nil {
+		return fmt.Errorf("write state: %w", err)
+	}
+	return nil
+}

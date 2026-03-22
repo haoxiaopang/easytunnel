@@ -1,0 +1,10 @@
+listen_address: ":8443"
+database_path: "./easytunnel.db"
+network_cidr: "10.10.0.0/24"
+relay_endpoint: "82.156.217.146:51820"
+relay_public_key: "replace-with-relay-public-key"
+relay_virtual_ip: "10.10.0.1"
+bootstrap_tokens:
+  - "replace-with-bootstrap-token-1"
+heartbeat_interval: 30s
+heartbeat_timeout: 35s

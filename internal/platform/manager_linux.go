@@ -1,0 +1,131 @@
+//go:build linux
+
+package platform
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/vishvananda/netlink"
+)
+
+type linuxManager struct{}
+
+func NewNetworkManager(target string) NetworkManager {
+	if target == "" || strings.EqualFold(target, "linux") {
+		return &linuxManager{}
+	}
+	return StubManager{}
+}
+
+func (m *linuxManager) Initialize(context.Context) error {
+	return nil
+}
+
+func (m *linuxManager) CreateTUN(context.Context, TUNConfig) error {
+	return nil
+}
+
+func (m *linuxManager) SetInterfaceAddress(_ context.Context, ifName string, address net.IP, prefixLen int) error {
+	link, err := netlink.LinkByName(ifName)
+	if err != nil {
+		return fmt.Errorf("lookup link %q: %w", ifName, err)
+	}
+	addr := &netlink.Addr{IPNet: &net.IPNet{IP: address, Mask: net.CIDRMask(prefixLen, 32)}}
+	if err := netlink.AddrReplace(link, addr); err != nil {
+		return fmt.Errorf("set addr on %q: %w", ifName, err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		return fmt.Errorf("set link up %q: %w", ifName, err)
+	}
+	return nil
+}
+
+func (m *linuxManager) InstallRoute(_ context.Context, route Route) error {
+	linkIndex := 0
+	if route.Interface != "" {
+		link, err := netlink.LinkByName(route.Interface)
+		if err != nil {
+			return fmt.Errorf("lookup route interface %q: %w", route.Interface, err)
+		}
+		linkIndex = link.Attrs().Index
+	}
+	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
+	if err := netlink.RouteReplace(&entry); err != nil {
+		return fmt.Errorf("replace route %s: %w", route.CIDR.String(), err)
+	}
+	return nil
+}
+
+func (m *linuxManager) RemoveRoute(_ context.Context, route Route) error {
+	linkIndex := 0
+	if route.Interface != "" {
+		link, err := netlink.LinkByName(route.Interface)
+		if err != nil {
+			return fmt.Errorf("lookup route interface %q: %w", route.Interface, err)
+		}
+		linkIndex = link.Attrs().Index
+	}
+	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
+	if err := netlink.RouteDel(&entry); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such process") {
+		return fmt.Errorf("delete route %s: %w", route.CIDR.String(), err)
+	}
+	return nil
+}
+
+func (m *linuxManager) ApplyDNS(_ context.Context, cfg DNSConfig) error {
+	if cfg.Mode == DNSModeLocal {
+		return nil
+	}
+	return fmt.Errorf("dns override not implemented")
+}
+
+func (m *linuxManager) RestoreDNS(context.Context) error {
+	return nil
+}
+
+func (m *linuxManager) EnableForwarding(context.Context) error {
+	return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
+}
+
+func (m *linuxManager) DisableForwarding(context.Context) error {
+	return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("0\n"), 0o644)
+}
+
+func (m *linuxManager) ApplyNAT(_ context.Context, cfg NATConfig) error {
+	if !cfg.Enabled || cfg.Outbound == "" || cfg.SourceCIDR == nil {
+		return nil
+	}
+	cmd := exec.Command("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
+	if err := cmd.Run(); err == nil {
+		return nil
+	}
+	cmd = exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("apply nat rule: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func (m *linuxManager) RemoveNAT(_ context.Context, cfg NATConfig) error {
+	if cfg.Outbound == "" || cfg.SourceCIDR == nil {
+		return nil
+	}
+	cmd := exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		trimmed := strings.TrimSpace(string(output))
+		if trimmed == "" {
+			return nil
+		}
+		return fmt.Errorf("remove nat rule: %w: %s", err, trimmed)
+	}
+	return nil
+}
+
+func (m *linuxManager) Close() error {
+	return nil
+}
