@@ -243,6 +243,12 @@ func (s *Server) handleExitSelection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
+	if s.relay != nil {
+		if err := s.relay.Sync(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

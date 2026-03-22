@@ -33,6 +33,13 @@ type RelayPeer struct {
 	NodeID             string
 	WireGuardPublicKey string
 	VirtualIP          string
+	AllowedIPs         []string
+}
+
+type RelayExitSelection struct {
+	ClientNodeID    string
+	ClientVirtualIP string
+	ExitNodeID      string
 }
 
 func OpenStore(cfg *config.ServerConfig) (*Store, error) {
@@ -318,6 +325,11 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 }
 
 func (s *Store) RelayPeers() ([]RelayPeer, error) {
+	activeExitNodes, err := s.activeExitNodes()
+	if err != nil {
+		return nil, err
+	}
+
 	rows, err := s.db.Query(`
 SELECT id, wg_public_key, virtual_ip
 FROM nodes
@@ -334,9 +346,59 @@ ORDER BY name ASC
 		if err := rows.Scan(&peer.NodeID, &peer.WireGuardPublicKey, &peer.VirtualIP); err != nil {
 			return nil, err
 		}
+		peer.AllowedIPs = []string{peer.VirtualIP + "/32"}
+		if _, ok := activeExitNodes[peer.NodeID]; ok {
+			peer.AllowedIPs = append(peer.AllowedIPs, "0.0.0.0/1", "128.0.0.0/1")
+		}
 		peers = append(peers, peer)
 	}
 	return peers, rows.Err()
+}
+
+func (s *Store) RelayExitSelections() ([]RelayExitSelection, error) {
+	rows, err := s.db.Query(`
+SELECT c.id, c.virtual_ip, sel.exit_node_id
+FROM exit_node_selections sel
+JOIN nodes c ON c.id = sel.client_node_id
+WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
+ORDER BY c.name ASC
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	selections := make([]RelayExitSelection, 0)
+	for rows.Next() {
+		var item RelayExitSelection
+		if err := rows.Scan(&item.ClientNodeID, &item.ClientVirtualIP, &item.ExitNodeID); err != nil {
+			return nil, err
+		}
+		selections = append(selections, item)
+	}
+	return selections, rows.Err()
+}
+
+func (s *Store) activeExitNodes() (map[string]struct{}, error) {
+	rows, err := s.db.Query(`
+SELECT DISTINCT exit_node_id
+FROM exit_node_selections
+WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != ''
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	active := make(map[string]struct{})
+	for rows.Next() {
+		var exitNodeID string
+		if err := rows.Scan(&exitNodeID); err != nil {
+			return nil, err
+		}
+		active[exitNodeID] = struct{}{}
+	}
+	return active, rows.Err()
 }
 
 func (s *Store) getNode(nodeID string) (*model.Node, error) {

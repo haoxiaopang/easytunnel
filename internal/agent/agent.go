@@ -307,8 +307,7 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if overlayCIDR == nil {
 		return nil
 	}
-	lookupIP := relayLookupIP(cfgResp.Relay.Endpoint)
-	routeInfo, err := r.network.LookupRoute(ctx, lookupIP)
+	routeInfo, err := r.network.LookupRoute(ctx, defaultEgressProbeIP())
 	if err != nil {
 		return err
 	}
@@ -367,14 +366,8 @@ func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
 	return cidr
 }
 
-func relayLookupIP(endpoint string) net.IP {
-	host, _, err := net.SplitHostPort(endpoint)
-	if err == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			return ip
-		}
-	}
-	return net.ParseIP("1.1.1.1")
+func defaultEgressProbeIP() net.IP {
+	return net.ParseIP("8.8.8.8")
 }
 
 func collectAllowedIPs(routes []model.RouteSpec) []string {

@@ -305,7 +305,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 4. 当前 Linux exit 节点只实现了最小 forwarding 和 `MASQUERADE`，尚未覆盖更细的 FORWARD 规则治理与异常恢复。
 5. 当前没有实现 Windows Wintun。
 6. 当前没有 systemd service 或 Windows service 集成。
-7. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点最小状态。
+7. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点真实出网路径。
 
 ## 最小联调脚本
 
@@ -351,7 +351,9 @@ sudo bash scripts/dual-node-lab.sh --keep
 4. 验证 node-a 已将出口节点选择同步到控制面
 5. 验证 node-a 的公网默认路由已切到 `easytunnel0`
 6. 验证 node-a 到 relay 公网地址仍保留物理保底路由
-7. 验证 node-b 已开启 IPv4 forwarding 并写入 `MASQUERADE` 规则
+7. 在独立的“公网模拟” namespace 中启动 HTTP 回显服务
+8. 验证 node-b 已开启 IPv4 forwarding 并写入 `MASQUERADE` 规则
+9. 让 node-a 通过 tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址已经变成 node-b 的公网侧地址
 
 运行方式：
 
@@ -365,7 +367,9 @@ sudo bash scripts/exit-node-lab.sh
 sudo bash scripts/exit-node-lab.sh --keep
 ```
 
-注意：这个脚本当前验证的是“出口节点控制面选择 + 客户端默认路由切换 + exit 节点本机 forwarding/NAT 状态”。它还不等价于“已经完成端到端公网出网验证”，因为当前服务端 relay 对 exit 流量的更完整转发策略和异常恢复仍在继续完善。
+注意：这个脚本现在验证的是“出口节点控制面选择 + 客户端默认路由切换 + exit 节点 forwarding/NAT + 真实 HTTP 出网路径”。
+
+这里的“公网”仍然是单机实验里的独立 namespace，而不是真实互联网，因此它验证的是数据路径正确性，而不是第三方公网可达性或外部站点稳定性。
 
 ## 开发路线
 
@@ -439,7 +443,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
 - [ ] 补充服务端和客户端单元测试
 - [ ] 补充控制面 API 的集成测试
-- [ ] 补充出口节点公网出网场景验证脚本
+- [x] 补充出口节点公网出网场景验证脚本
 - [ ] 补充 Windows 客户端验证清单
 - [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
 - [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态

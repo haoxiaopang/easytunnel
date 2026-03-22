@@ -10,6 +10,8 @@ import (
 	"easytunnel/internal/config"
 	"easytunnel/internal/platform"
 	"easytunnel/internal/wg"
+
+	"github.com/vishvananda/netlink"
 )
 
 type RelayManager struct {
@@ -18,8 +20,15 @@ type RelayManager struct {
 	network    platform.NetworkManager
 	privateKey string
 	device     *wg.Device
+	appliedExitRoutes []relayExitRoute
 	mu         sync.Mutex
 	closed     bool
+}
+
+type relayExitRoute struct {
+	SourceCIDR string
+	Table      int
+	Priority   int
 }
 
 func NewRelayManager(cfg *config.ServerConfig, store *Store, privateKey string) (*RelayManager, error) {
@@ -79,6 +88,9 @@ func (m *RelayManager) Close() error {
 	}
 	m.closed = true
 	var closeErr error
+	if err := m.clearExitRoutesLocked(); err != nil {
+		closeErr = err
+	}
 	if m.device != nil {
 		closeErr = m.device.Close()
 		m.device = nil
@@ -133,11 +145,15 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load relay peers: %w", err)
 	}
+	selections, err := m.store.RelayExitSelections()
+	if err != nil {
+		return fmt.Errorf("load relay exit selections: %w", err)
+	}
 	wgPeers := make([]wg.PeerConfig, 0, len(peers))
 	for _, peer := range peers {
 		wgPeers = append(wgPeers, wg.PeerConfig{
 			PublicKey:           peer.WireGuardPublicKey,
-			AllowedIPs:          []string{peer.VirtualIP + "/32"},
+			AllowedIPs:          peer.AllowedIPs,
 			PersistentKeepalive: 25,
 		})
 	}
@@ -152,7 +168,109 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 	if err := m.setRelayAddress(ctx); err != nil {
 		return err
 	}
+	if err := m.syncExitRoutesLocked(selections); err != nil {
+		return fmt.Errorf("sync relay exit routes: %w", err)
+	}
 	return nil
+}
+
+func (m *RelayManager) syncExitRoutesLocked(selections []RelayExitSelection) error {
+	if err := m.clearExitRoutesLocked(); err != nil {
+		return err
+	}
+
+	desired := make([]relayExitRoute, 0, len(selections))
+	for _, selection := range selections {
+		route, err := relayExitRouteForClient(selection.ClientVirtualIP)
+		if err != nil {
+			return err
+		}
+		desired = append(desired, route)
+
+		rule, err := buildExitRule(route)
+		if err != nil {
+			return err
+		}
+		if err := netlink.RuleAdd(rule); err != nil && !isNetlinkExist(err) {
+			return fmt.Errorf("add policy rule for %s: %w", selection.ClientVirtualIP, err)
+		}
+
+		defaultRoute := netlink.Route{LinkIndex: 0, Dst: nil, Table: route.Table}
+		link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
+		if err != nil {
+			return fmt.Errorf("lookup relay interface %q: %w", m.cfg.RelayInterfaceName, err)
+		}
+		_, defaultCIDR, err := net.ParseCIDR("0.0.0.0/0")
+		if err != nil {
+			return fmt.Errorf("parse relay default route: %w", err)
+		}
+		defaultRoute.LinkIndex = link.Attrs().Index
+		defaultRoute.Dst = defaultCIDR
+		defaultRoute.Scope = netlink.SCOPE_UNIVERSE
+		if err := netlink.RouteReplace(&defaultRoute); err != nil {
+			return fmt.Errorf("install relay default route for %s: %w", selection.ClientVirtualIP, err)
+		}
+	}
+
+	m.appliedExitRoutes = desired
+	return nil
+}
+
+func (m *RelayManager) clearExitRoutesLocked() error {
+	for _, route := range m.appliedExitRoutes {
+		rule, err := buildExitRule(route)
+		if err == nil {
+			if delErr := netlink.RuleDel(rule); delErr != nil && !isNetlinkMissing(delErr) {
+				return fmt.Errorf("delete policy rule for %s: %w", route.SourceCIDR, delErr)
+			}
+		}
+			_, defaultCIDR, err := net.ParseCIDR("0.0.0.0/0")
+			if err != nil {
+				return fmt.Errorf("parse relay default route: %w", err)
+			}
+			defaultRoute := netlink.Route{Table: route.Table, Dst: defaultCIDR}
+		if delErr := netlink.RouteDel(&defaultRoute); delErr != nil && !isNetlinkMissing(delErr) {
+			return fmt.Errorf("delete relay default route for %s: %w", route.SourceCIDR, delErr)
+		}
+	}
+	m.appliedExitRoutes = nil
+	return nil
+}
+
+func relayExitRouteForClient(clientVirtualIP string) (relayExitRoute, error) {
+	ip := net.ParseIP(clientVirtualIP)
+	if ip == nil {
+		return relayExitRoute{}, fmt.Errorf("invalid client virtual ip %q", clientVirtualIP)
+	}
+	ipv4 := ip.To4()
+	if ipv4 == nil {
+		return relayExitRoute{}, fmt.Errorf("non-ipv4 client virtual ip %q", clientVirtualIP)
+	}
+	return relayExitRoute{
+		SourceCIDR: clientVirtualIP + "/32",
+		Table:      20000 + int(ipv4[3]),
+		Priority:   20000 + int(ipv4[3]),
+	}, nil
+}
+
+func buildExitRule(route relayExitRoute) (*netlink.Rule, error) {
+	_, src, err := net.ParseCIDR(route.SourceCIDR)
+	if err != nil {
+		return nil, fmt.Errorf("parse source cidr %q: %w", route.SourceCIDR, err)
+	}
+	rule := netlink.NewRule()
+	rule.Table = route.Table
+	rule.Priority = route.Priority
+	rule.Src = src
+	return rule, nil
+}
+
+func isNetlinkExist(err error) bool {
+	return err != nil && (err.Error() == "file exists" || err.Error() == "object already exists")
+}
+
+func isNetlinkMissing(err error) bool {
+	return err != nil && (err.Error() == "no such process" || err.Error() == "file does not exist")
 }
 
 func relayListenPort(endpoint string) (int, error) {
