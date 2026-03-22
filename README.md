@@ -304,7 +304,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 4. 当前 Linux exit 节点只实现了最小 forwarding 和 `MASQUERADE`，尚未覆盖更细的 FORWARD 规则治理与异常恢复。
 5. 当前没有实现 Windows Wintun。
 6. 当前没有 systemd service 或 Windows service 集成。
-7. 当前没有完整的自动化测试；但仓库已经提供一个最小的 Linux 单机双 namespace 联调脚本。
+7. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点最小状态。
 
 ## 最小联调脚本
 
@@ -312,7 +312,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 
 这个脚本会在一台 Linux 主机上完成下面这些动作：
 
-1. 构建 easytunnel 二进制
+1. 直接使用已存在的 [bin/easytunnel](bin/easytunnel) 二进制
 2. 创建一个 host bridge 和两个 network namespace
 3. 启动一个本地 server
 4. 在两个 namespace 中分别启动 node-a 和 node-b
@@ -337,6 +337,34 @@ sudo bash scripts/dual-node-lab.sh --keep
 2. 需要 root 权限
 3. 需要系统中存在 `ip`、`ping`、`go`
 4. 当前脚本验证的是“server + 两个 Linux client 的最小 overlay 互通”，不覆盖出口节点流量切换
+
+## 出口节点脚本
+
+仓库现在还提供一个单机 Linux 出口节点验证脚本：[scripts/exit-node-lab.sh](scripts/exit-node-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 直接使用已存在的 [bin/easytunnel](bin/easytunnel) 二进制
+2. 启动一个 `exit` 角色的 node-b
+3. 启动一个把 `preferred_exit_node` 指向 node-b 的 node-a
+4. 验证 node-a 已将出口节点选择同步到控制面
+5. 验证 node-a 的公网默认路由已切到 `easytunnel0`
+6. 验证 node-a 到 relay 公网地址仍保留物理保底路由
+7. 验证 node-b 已开启 IPv4 forwarding 并写入 `MASQUERADE` 规则
+
+运行方式：
+
+```bash
+sudo bash scripts/exit-node-lab.sh
+```
+
+保留现场：
+
+```bash
+sudo bash scripts/exit-node-lab.sh --keep
+```
+
+注意：这个脚本当前验证的是“出口节点控制面选择 + 客户端默认路由切换 + exit 节点本机 forwarding/NAT 状态”。它还不等价于“已经完成端到端公网出网验证”，因为当前服务端 relay 对 exit 流量的更完整转发策略和异常恢复仍在继续完善。
 
 ## 开发路线
 
@@ -381,6 +409,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 将 `preferred_exit_node` 接入 agent 行为，可自动同步出口节点选择
 - [x] 为 Linux `exit` 节点接入最小 forwarding 与 iptables `MASQUERADE` 工作流
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
+- [x] 提供 Linux 出口节点最小状态验证脚本，用于检查出口节点选择、默认路由切换和 NAT 基础状态
 
 ### 一期未实现
 
@@ -408,7 +437,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
 - [ ] 补充服务端和客户端单元测试
 - [ ] 补充控制面 API 的集成测试
-- [ ] 补充出口节点场景验证脚本
+- [ ] 补充出口节点公网出网场景验证脚本
 - [ ] 补充 Windows 客户端验证清单
 - [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
 - [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态

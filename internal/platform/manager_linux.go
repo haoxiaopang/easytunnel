@@ -54,7 +54,7 @@ func (m *linuxManager) InstallRoute(_ context.Context, route Route) error {
 		}
 		linkIndex = link.Attrs().Index
 	}
-	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
+	entry := buildNetlinkRoute(route, linkIndex)
 	if err := netlink.RouteReplace(&entry); err != nil {
 		return fmt.Errorf("replace route %s: %w", route.CIDR.String(), err)
 	}
@@ -70,11 +70,22 @@ func (m *linuxManager) RemoveRoute(_ context.Context, route Route) error {
 		}
 		linkIndex = link.Attrs().Index
 	}
-	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
+	entry := buildNetlinkRoute(route, linkIndex)
 	if err := netlink.RouteDel(&entry); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such process") {
 		return fmt.Errorf("delete route %s: %w", route.CIDR.String(), err)
 	}
 	return nil
+}
+
+func buildNetlinkRoute(route Route, linkIndex int) netlink.Route {
+	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
+	if route.CIDR != nil && route.Gateway != nil && route.CIDR.Contains(route.Gateway) {
+		entry.Gw = nil
+	}
+	if linkIndex > 0 && entry.Gw == nil {
+		entry.Scope = netlink.SCOPE_LINK
+	}
+	return entry
 }
 
 func (m *linuxManager) LookupRoute(_ context.Context, destination net.IP) (*RouteInfo, error) {

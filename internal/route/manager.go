@@ -11,9 +11,10 @@ import (
 )
 
 type Manager struct {
-	network platform.NetworkManager
-	ifName  string
-	applied []platform.Route
+	network         platform.NetworkManager
+	ifName          string
+	applied         []platform.Route
+	defaultFallback *platform.Route
 }
 
 func New(network platform.NetworkManager, ifName string) *Manager {
@@ -21,13 +22,27 @@ func New(network platform.NetworkManager, ifName string) *Manager {
 }
 
 func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
+	hasRelayDefault := false
 	desired := make([]platform.Route, 0, len(routes))
 	for _, routeSpec := range routes {
 		route, err := m.toRoute(ctx, routeSpec)
 		if err != nil {
 			return err
 		}
+		if isDefaultRoute(route) && route.Interface == m.ifName {
+			hasRelayDefault = true
+		}
 		desired = append(desired, route)
+	}
+
+	if hasRelayDefault && m.defaultFallback == nil {
+		fallback, err := m.currentDefaultRoute(ctx)
+		if err != nil {
+			return err
+		}
+		if fallback != nil && fallback.Interface != m.ifName {
+			m.defaultFallback = fallback
+		}
 	}
 
 	sort.SliceStable(desired, func(i, j int) bool {
@@ -55,6 +70,13 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 		}
 	}
 
+	if !hasRelayDefault && m.defaultFallback != nil {
+		if err := m.network.InstallRoute(ctx, *m.defaultFallback); err != nil {
+			return fmt.Errorf("restore default route %s: %w", m.defaultFallback.CIDR.String(), err)
+		}
+		m.defaultFallback = nil
+	}
+
 	m.applied = append(m.applied[:0], desired...)
 	return nil
 }
@@ -69,7 +91,11 @@ func (m *Manager) toRoute(ctx context.Context, routeSpec model.RouteSpec) (platf
 	switch routeSpec.Via {
 	case "relay":
 		route.Interface = m.ifName
-		route.Metric = 100
+		if isDefaultCIDR(cidr) {
+			route.Metric = 0
+		} else {
+			route.Metric = 100
+		}
 	case "physical":
 		info, err := m.network.LookupRoute(ctx, probeIPFromCIDR(cidr))
 		if err != nil {
@@ -84,6 +110,33 @@ func (m *Manager) toRoute(ctx context.Context, routeSpec model.RouteSpec) (platf
 		return platform.Route{}, fmt.Errorf("unsupported route target %q", routeSpec.Via)
 	}
 	return route, nil
+}
+
+func (m *Manager) currentDefaultRoute(ctx context.Context) (*platform.Route, error) {
+	info, err := m.network.LookupRoute(ctx, net.ParseIP("8.8.8.8"))
+	if err != nil {
+		return nil, fmt.Errorf("lookup current default route: %w", err)
+	}
+	if info == nil || info.Interface == "" {
+		return nil, nil
+	}
+	_, cidr, err := net.ParseCIDR("0.0.0.0/0")
+	if err != nil {
+		return nil, err
+	}
+	return &platform.Route{CIDR: cidr, Interface: info.Interface, Gateway: info.Gateway, Metric: 0}, nil
+}
+
+func isDefaultRoute(route platform.Route) bool {
+	return route.CIDR != nil && isDefaultCIDR(route.CIDR)
+}
+
+func isDefaultCIDR(cidr *net.IPNet) bool {
+	if cidr == nil {
+		return false
+	}
+	ones, bits := cidr.Mask.Size()
+	return ones == 0 && bits == 32
 }
 
 func routeKey(route platform.Route) string {

@@ -2,8 +2,6 @@
 
 set -euo pipefail
 
-export PATH="$PATH:/usr/local/go/bin"
-
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LAB_DIR=${LAB_DIR:-"$ROOT_DIR/.tmp/dual-node-lab"}
 BIN_PATH=${BIN_PATH:-"$ROOT_DIR/bin/easytunnel"}
@@ -83,9 +81,14 @@ fi
 
 require_cmd ip
 require_cmd ping
-require_cmd go
 require_cmd sed
 require_cmd grep
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  printf 'missing executable binary: %s\n' "$BIN_PATH" >&2
+  printf 'build it first, for example: go build -o %s ./cmd/easytunnel\n' "$BIN_PATH" >&2
+  exit 1
+fi
 
 mkdir -p "$LAB_DIR" "$ROOT_DIR/bin"
 
@@ -192,12 +195,6 @@ wait_for_ping() {
 
   return 1
 }
-
-log "构建 easytunnel 二进制"
-(
-  cd "$ROOT_DIR"
-  go build -o "$BIN_PATH" ./cmd/easytunnel
-)
 
 log "清理旧实验资源"
 ip netns del "$NS_A" >/dev/null 2>&1 || true
