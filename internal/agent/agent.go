@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"strings"
 	"time"
 
 	"easytunnel/internal/config"
@@ -31,14 +32,17 @@ const (
 )
 
 type Runner struct {
-	cfg      *config.ClientConfig
-	store    *state.Store
-	client   *controlclient.Client
-	network  platform.NetworkManager
-	routes   *route.Manager
-	wgDevice *wg.Device
-	state    State
-	lastConf *model.ConfigResponse
+	cfg               *config.ClientConfig
+	store             *state.Store
+	client            *controlclient.Client
+	network           platform.NetworkManager
+	routes            *route.Manager
+	wgDevice          *wg.Device
+	state             State
+	lastConf          *model.ConfigResponse
+	tunnelReady       bool
+	natConfig         *platform.NATConfig
+	forwardingEnabled bool
 }
 
 func New(cfg *config.ClientConfig) *Runner {
@@ -61,6 +65,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
+		if err := r.teardownExitServices(context.Background()); err != nil {
+			log.Printf("teardown exit services: %v", err)
+		}
 		if err := r.network.Close(); err != nil {
 			log.Printf("close network manager: %v", err)
 		}
@@ -117,9 +124,16 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if changed {
+		configResp, err = r.syncPreferredExitNode(ctx, configResp)
+		if err != nil {
+			return err
+		}
 		r.lastConf = configResp
 		if err := r.applyConfig(ctx, privateKey, configResp); err != nil {
+			r.tunnelReady = false
 			log.Printf("apply initial config failed: %v", err)
+		} else {
+			r.tunnelReady = true
 		}
 		localState.LastAppliedConfigVersion = configResp.Version
 		localState.SelectedExitNodeID = configResp.SelectedExitNodeID
@@ -148,7 +162,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			hbResp, err := r.client.Heartbeat(ctx, model.HeartbeatRequest{
 				Status:             string(model.StatusHealthy),
 				LastConfigVersion:  localState.LastAppliedConfigVersion,
-				TunnelReady:        false,
+				TunnelReady:        r.tunnelReady,
 				UsingExitNode:      localState.SelectedExitNodeID != "",
 				SelectedExitNodeID: localState.SelectedExitNodeID,
 			})
@@ -165,9 +179,17 @@ func (r *Runner) Run(ctx context.Context) error {
 				}
 				if changed {
 					r.state = StateReconfiguring
+					cfgResp, err = r.syncPreferredExitNode(ctx, cfgResp)
+					if err != nil {
+						log.Printf("sync preferred exit node failed: %v", err)
+						continue
+					}
 					r.lastConf = cfgResp
 					if err := r.applyConfig(ctx, privateKey, cfgResp); err != nil {
+						r.tunnelReady = false
 						log.Printf("apply config failed: %v", err)
+					} else {
+						r.tunnelReady = true
 					}
 					localState.LastAppliedConfigVersion = cfgResp.Version
 					localState.SelectedExitNodeID = cfgResp.SelectedExitNodeID
@@ -232,7 +254,118 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 	if err := r.routes.Apply(ctx, cfgResp.Routes); err != nil {
 		return err
 	}
+	if err := r.configureExitServices(ctx, cfgResp); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (r *Runner) syncPreferredExitNode(ctx context.Context, cfgResp *model.ConfigResponse) (*model.ConfigResponse, error) {
+	if cfgResp == nil || strings.TrimSpace(r.cfg.PreferredExitNode) == "" {
+		return cfgResp, nil
+	}
+	desired := strings.TrimSpace(r.cfg.PreferredExitNode)
+	desiredNodeID := resolvePreferredExitNode(cfgResp.ExitNodes, desired)
+	if desiredNodeID == "" {
+		log.Printf("preferred_exit_node=%q not found in advertised exit nodes", desired)
+		return cfgResp, nil
+	}
+	if desiredNodeID == cfgResp.SelectedExitNodeID {
+		return cfgResp, nil
+	}
+	resp, err := r.client.SelectExitNode(ctx, model.ExitNodeSelectionRequest{ExitNodeID: desiredNodeID, Enabled: true})
+	if err != nil {
+		return nil, err
+	}
+	refreshed, changed, err := r.client.CurrentConfig(ctx, resp.ConfigVersion-1)
+	if err != nil {
+		return nil, err
+	}
+	if !changed || refreshed == nil {
+		return cfgResp, nil
+	}
+	return refreshed, nil
+}
+
+func resolvePreferredExitNode(exitNodes []model.PeerInfo, preferred string) string {
+	for _, peer := range exitNodes {
+		if peer.NodeID == preferred || peer.NodeName == preferred {
+			return peer.NodeID
+		}
+	}
+	return ""
+}
+
+func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.ConfigResponse) error {
+	if cfgResp == nil || cfgResp.Self.Role != model.RoleExitNode {
+		return r.teardownExitServices(ctx)
+	}
+	overlayCIDR := overlayCIDRFromRoutes(cfgResp.Routes)
+	if overlayCIDR == nil {
+		return nil
+	}
+	lookupIP := relayLookupIP(cfgResp.Relay.Endpoint)
+	routeInfo, err := r.network.LookupRoute(ctx, lookupIP)
+	if err != nil {
+		return err
+	}
+	if routeInfo == nil || routeInfo.Interface == "" {
+		return nil
+	}
+	if err := r.network.EnableForwarding(ctx); err != nil {
+		return err
+	}
+	r.forwardingEnabled = true
+	natCfg := &platform.NATConfig{Enabled: true, Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
+	if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
+		return err
+	}
+	r.natConfig = natCfg
+	return nil
+}
+
+func (r *Runner) teardownExitServices(ctx context.Context) error {
+	var firstErr error
+	if r.natConfig != nil {
+		if err := r.network.RemoveNAT(ctx, *r.natConfig); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		r.natConfig = nil
+	}
+	if r.forwardingEnabled {
+		if err := r.network.DisableForwarding(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		r.forwardingEnabled = false
+	}
+	return firstErr
+}
+
+func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
+	for _, routeSpec := range routes {
+		if routeSpec.Via != "relay" || routeSpec.CIDR == "0.0.0.0/0" {
+			continue
+		}
+		_, cidr, err := net.ParseCIDR(routeSpec.CIDR)
+		if err == nil {
+			return cidr
+		}
+	}
+	_, cidr, err := net.ParseCIDR("10.10.0.0/24")
+	if err != nil {
+		return nil
+	}
+	return cidr
+}
+
+func relayLookupIP(endpoint string) net.IP {
+	host, _, err := net.SplitHostPort(endpoint)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			return ip
+		}
+	}
+	return net.ParseIP("1.1.1.1")
 }
 
 func collectAllowedIPs(routes []model.RouteSpec) []string {

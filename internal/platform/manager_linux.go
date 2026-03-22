@@ -77,6 +77,26 @@ func (m *linuxManager) RemoveRoute(_ context.Context, route Route) error {
 	return nil
 }
 
+func (m *linuxManager) LookupRoute(_ context.Context, destination net.IP) (*RouteInfo, error) {
+	routes, err := netlink.RouteGet(destination)
+	if err != nil {
+		return nil, fmt.Errorf("lookup route to %s: %w", destination.String(), err)
+	}
+	if len(routes) == 0 {
+		return nil, fmt.Errorf("no route to %s", destination.String())
+	}
+	selected := routes[0]
+	info := &RouteInfo{Gateway: selected.Gw}
+	if selected.LinkIndex > 0 {
+		link, err := netlink.LinkByIndex(selected.LinkIndex)
+		if err != nil {
+			return nil, fmt.Errorf("lookup link by index %d: %w", selected.LinkIndex, err)
+		}
+		info.Interface = link.Attrs().Name
+	}
+	return info, nil
+}
+
 func (m *linuxManager) ApplyDNS(_ context.Context, cfg DNSConfig) error {
 	if cfg.Mode == DNSModeLocal {
 		return nil

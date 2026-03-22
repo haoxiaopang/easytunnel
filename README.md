@@ -58,12 +58,14 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 11. agent 已经具备“尝试应用配置到 Linux 数据面”的最小路径，在 relay 公钥存在时会开始创建 WireGuard 设备、设置接口地址并安装基础路由。
 12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
+14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
+15. Linux `exit` 节点已具备最小 forwarding 与 iptables `MASQUERADE` 工作流。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
 1. Linux 数据面目前只完成最小骨架，尚未覆盖完整回滚、重配置和异常恢复。
-2. Linux 出口节点 forwarding 和 SNAT 逻辑仍未打通到完整工作流。
-3. 虽然 server 已具备最小 relay 配置能力，但还缺少真实联调验证、FORWARD 链策略治理和更稳健的清理逻辑。
+2. Linux 出口节点虽然已具备最小 forwarding 和 `MASQUERADE` 逻辑，但默认路由切换、回滚、FORWARD 链治理和完整公网联调仍未完成。
+3. 虽然 server 已具备最小 relay 配置能力，但还缺少更稳健的清理逻辑和出口路径的端到端验证。
 4. Windows 的 Wintun 接入仍未实现。
 5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
@@ -228,63 +230,12 @@ VPS 在覆盖网中的虚拟地址，当前默认 10.10.0.1。
 
 ### 客户端配置
 
-客户端示例字段：
-
-1. `control_url`
-控制面地址。
-
-2. `node_name`
-节点名称，当前要求唯一。
-
-3. `platform`
-当前支持 `linux` 或 `windows`。
-
-4. `role`
 当前支持 `client` 或 `exit`。
 
 注意：Windows 一期不能作为出口节点，服务端会拒绝这类注册。
-
-5. `state_path`
-本地状态文件路径。
-
-6. `private_key_path`
-本地 WireGuard 私钥路径。
-
-7. `bootstrap_token`
-首次注册使用。
-
-8. `preferred_exit_node`
-保留字段，后续用于指定默认出口节点。
-
-9. `dns_mode`
-当前建议为 `local`。
-
-## 快速开始
-
-下面的步骤适合本地开发或在一台 VPS 上做控制面验证。
-
-### 1. 安装 Go
-
-建议使用 Go 1.23 或更高版本。
-
-当前项目已在 Go 1.26.1 下通过编译测试。
-
-### 2. 准备配置文件
-
-复制示例配置：
-
-```bash
 cp server.example.yaml server.yaml
 cp client.example.yaml client.yaml
 ```
-
-根据你的实际环境修改：
-
-1. VPS 公网地址
-2. bootstrap token
-3. 控制面地址
-4. 节点名称
-
 ### 3. 安装依赖并编译
 
 ```bash
@@ -318,14 +269,21 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 读取或生成私钥
 3. 计算公钥
 4. 首次注册或恢复已有节点身份
-5. 拉取当前配置
-6. 周期性发送心跳
+5. 如配置了 `preferred_exit_node`，尝试把目标出口节点同步到控制面
+6. 拉取当前配置并应用到本机
+7. 周期性发送心跳，并上报当前 tunnel readiness
 
 当服务端配置提供 `relay_public_key` 时，agent 还会尝试：
 
 1. 创建名为 `easytunnel0` 的 WireGuard 设备
 2. 将节点虚拟 IP 绑定到接口
 3. 安装控制面下发的基础路由
+
+如果当前节点角色是 `exit`，agent 还会继续尝试：
+
+1. 探测宿主机到公网的出接口
+2. 开启 IPv4 forwarding
+3. 对覆盖网网段应用 iptables `MASQUERADE`
 
 与此同时，server 现在也会尝试：
 
@@ -343,7 +301,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 1. 控制面当前使用 HTTP，尚未接入 TLS。
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前没有完成出口节点完整默认路由切换与回滚。
-4. 当前没有实现 Linux exit 节点完整的 forwarding 和 SNAT 工作流。
+4. 当前 Linux exit 节点只实现了最小 forwarding 和 `MASQUERADE`，尚未覆盖更细的 FORWARD 规则治理与异常恢复。
 5. 当前没有实现 Windows Wintun。
 6. 当前没有 systemd service 或 Windows service 集成。
 7. 当前没有完整的自动化测试；但仓库已经提供一个最小的 Linux 单机双 namespace 联调脚本。
@@ -420,6 +378,8 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 实现 Linux 网络管理器最小骨架，支持接口地址设置、基础路由安装和最小 NAT 能力
 - [x] 实现基础 route manager，将控制面返回的路由应用到 Linux 平台
 - [x] 提供 Linux 单机双 namespace 最小联调脚本，用于验证 server 与两个 client 的 overlay 基础互通
+- [x] 将 `preferred_exit_node` 接入 agent 行为，可自动同步出口节点选择
+- [x] 为 Linux `exit` 节点接入最小 forwarding 与 iptables `MASQUERADE` 工作流
 
 ### 一期未实现
 
@@ -427,8 +387,8 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 让服务端真正运行 WireGuard 中继面，为客户端提供可互通的真实数据平面
 - [ ] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
 - [ ] 实现 Linux 出口节点默认路由切换时的保底路由，确保到 VPS 公网 IP 的直连不会丢失
-- [ ] 实现 Linux 出口节点 forwarding 能力
-- [ ] 实现 Linux 出口节点 SNAT 和 MASQUERADE 规则
+- [ ] 完善 Linux 出口节点 forwarding 规则治理与回滚
+- [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
 - [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
 - [ ] 完善 route manager，对路由安装、回滚和变更顺序做统一管理
 - [ ] 实现 DNS 策略抽象，至少支持 `local` 和预留 `override`
@@ -436,7 +396,6 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入
 - [ ] 实现 Windows 覆盖网路由安装
 - [ ] 验证 Windows 普通客户端通过 Linux 出口节点访问公网
-- [ ] 将 `preferred_exit_node` 配置真正接入 agent 行为
 - [ ] 在 agent 中实现重配置流程，将 `connected -> reconfiguring -> connected` 状态真正落地
 - [ ] 在 agent 中实现控制面不可达时的退避重试逻辑，而不只是简单记录 `disconnected`
 - [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚
