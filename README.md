@@ -390,36 +390,38 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 
 ### 一期未实现
 
+下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
+
 - [ ] 在 agent 中应用控制面下发的 peer 配置，而不只是保存配置版本
 - [ ] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
-- [ ] 继续完善服务端 WireGuard 中继面的异常恢复、清理回滚和多出口并发能力
+- [ ] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
 - [ ] 完善 Linux 出口节点默认路由切换时的回滚与异常恢复，确保到 VPS 公网 IP 的直连始终可恢复
 - [ ] 完善 Linux 出口节点 forwarding 规则治理与回滚
 - [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
 - [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
-- [ ] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
+- [ ] 继续完善服务端 WireGuard 中继面的异常恢复、清理回滚和多出口并发能力
+- [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚
+- [ ] 将本地 state 扩展为可保存路由、NAT、DNS 的恢复元数据
+- [ ] 在 agent 中实现重配置流程，将 `connected -> reconfiguring -> connected` 状态真正落地
+- [ ] 在 agent 中实现控制面不可达时的退避重试逻辑，而不只是简单记录 `disconnected`
 - [ ] 实现 DNS 策略抽象，至少支持 `local` 和预留 `override`
+- [ ] 实现控制面节点状态老化逻辑，区分 healthy、unhealthy、stale
+- [ ] 在控制面中补充更完整的配置版本和变更原因记录，而不仅是一个全局递增值
+- [ ] 补充服务端和客户端单元测试
+- [ ] 补充控制面 API 的集成测试
+- [x] 补充出口节点公网出网场景验证脚本
+- [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
+- [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入
 - [ ] 实现 Windows 覆盖网路由安装
 - [ ] 验证 Windows 普通客户端通过 Linux 出口节点访问公网
-- [ ] 在 agent 中实现重配置流程，将 `connected -> reconfiguring -> connected` 状态真正落地
-- [ ] 在 agent 中实现控制面不可达时的退避重试逻辑，而不只是简单记录 `disconnected`
-- [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚
-- [ ] 将本地 state 扩展为可保存路由、NAT、DNS 的恢复元数据
-- [ ] 实现控制面节点状态老化逻辑，区分 healthy、unhealthy、stale
-- [ ] 在控制面中补充更完整的配置版本和变更原因记录，而不仅是一个全局递增值
-- [ ] 在控制面中增加更严格的安全模型，替换当前简化的 bootstrap token + auth token 方案
-- [ ] 为服务端增加 TLS 支持，避免明文 HTTP
-- [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
-- [ ] 补充服务端和客户端单元测试
-- [ ] 补充控制面 API 的集成测试
-- [x] 补充出口节点公网出网场景验证脚本
 - [ ] 补充 Windows 客户端验证清单
-- [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
-- [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
 - [ ] 支持 Linux 上以 systemd 方式运行
 - [ ] 支持 Windows 上以 service 方式运行
+- [ ] 为服务端增加 TLS 支持，避免明文 HTTP
+- [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
+- [ ] 在控制面中增加更严格的安全模型，替换当前简化的 bootstrap token + auth token 方案
 
 ### 二期及以后
 
