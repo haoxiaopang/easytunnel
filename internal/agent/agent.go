@@ -65,6 +65,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
+		if err := r.routes.Apply(context.Background(), nil); err != nil {
+			log.Printf("remove managed routes: %v", err)
+		}
 		if err := r.teardownExitServices(context.Background()); err != nil {
 			log.Printf("teardown exit services: %v", err)
 		}
