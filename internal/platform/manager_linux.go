@@ -119,6 +119,14 @@ func (m *linuxManager) RestoreDNS(context.Context) error {
 	return nil
 }
 
+func (m *linuxManager) ForwardingEnabled(context.Context) (bool, error) {
+	data, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(data)) == "1", nil
+}
+
 func (m *linuxManager) EnableForwarding(context.Context) error {
 	return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
 }
@@ -146,10 +154,14 @@ func (m *linuxManager) RemoveNAT(_ context.Context, cfg NATConfig) error {
 	if cfg.Outbound == "" || cfg.SourceCIDR == nil {
 		return nil
 	}
+	checkCmd := exec.Command("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
+	if err := checkCmd.Run(); err != nil {
+		return nil
+	}
 	cmd := exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		trimmed := strings.TrimSpace(string(output))
-		if trimmed == "" {
+		if trimmed == "" || strings.Contains(strings.ToLower(trimmed), "no chain") || strings.Contains(strings.ToLower(trimmed), "bad rule") {
 			return nil
 		}
 		return fmt.Errorf("remove nat rule: %w: %s", err, trimmed)

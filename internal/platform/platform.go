@@ -52,6 +52,7 @@ type NetworkManager interface {
 	LookupRoute(context.Context, net.IP) (*RouteInfo, error)
 	ApplyDNS(context.Context, DNSConfig) error
 	RestoreDNS(context.Context) error
+	ForwardingEnabled(context.Context) (bool, error)
 	EnableForwarding(context.Context) error
 	DisableForwarding(context.Context) error
 	ApplyNAT(context.Context, NATConfig) error
@@ -71,8 +72,11 @@ func (StubManager) RemoveRoute(context.Context, Route) error  { return fmt.Error
 func (StubManager) LookupRoute(context.Context, net.IP) (*RouteInfo, error) {
 	return nil, fmt.Errorf("not implemented")
 }
-func (StubManager) ApplyDNS(context.Context, DNSConfig) error  { return fmt.Errorf("not implemented") }
-func (StubManager) RestoreDNS(context.Context) error           { return nil }
+func (StubManager) ApplyDNS(context.Context, DNSConfig) error { return fmt.Errorf("not implemented") }
+func (StubManager) RestoreDNS(context.Context) error          { return nil }
+func (StubManager) ForwardingEnabled(context.Context) (bool, error) {
+	return false, fmt.Errorf("not implemented")
+}
 func (StubManager) EnableForwarding(context.Context) error     { return fmt.Errorf("not implemented") }
 func (StubManager) DisableForwarding(context.Context) error    { return nil }
 func (StubManager) ApplyNAT(context.Context, NATConfig) error  { return fmt.Errorf("not implemented") }

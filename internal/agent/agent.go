@@ -42,7 +42,7 @@ type Runner struct {
 	lastConf          *model.ConfigResponse
 	tunnelReady       bool
 	natConfig         *platform.NATConfig
-	forwardingEnabled bool
+	forwardingManaged bool
 }
 
 func New(cfg *config.ClientConfig) *Runner {
@@ -315,10 +315,16 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if routeInfo == nil || routeInfo.Interface == "" {
 		return nil
 	}
-	if err := r.network.EnableForwarding(ctx); err != nil {
+	forwardingEnabled, err := r.network.ForwardingEnabled(ctx)
+	if err != nil {
 		return err
 	}
-	r.forwardingEnabled = true
+	if !forwardingEnabled {
+		if err := r.network.EnableForwarding(ctx); err != nil {
+			return err
+		}
+		r.forwardingManaged = true
+	}
 	natCfg := &platform.NATConfig{Enabled: true, Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
 	if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
 		return err
@@ -335,11 +341,11 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 		}
 		r.natConfig = nil
 	}
-	if r.forwardingEnabled {
+	if r.forwardingManaged {
 		if err := r.network.DisableForwarding(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		r.forwardingEnabled = false
+		r.forwardingManaged = false
 	}
 	return firstErr
 }

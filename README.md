@@ -60,10 +60,11 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
 15. Linux `exit` 节点已具备最小 forwarding 与 iptables `MASQUERADE` 工作流。
+16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、仅恢复 agent 自己开启的 forwarding，以及 NAT 删除前检查。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
-1. Linux 数据面目前只完成最小骨架，尚未覆盖完整回滚、重配置和异常恢复。
+1. Linux 数据面目前只完成最小骨架，虽然已经补了一层最小回滚与幂等保护，但仍未覆盖完整重配置、持久化恢复和崩溃后清理。
 2. Linux 出口节点虽然已具备最小 forwarding、`MASQUERADE` 和默认路由切换基础，但完整回滚、FORWARD 链治理和完整公网联调仍未完成。
 3. 虽然 server 已具备最小 relay 配置能力，但还缺少更稳健的清理逻辑和出口路径的端到端验证。
 4. Windows 的 Wintun 接入仍未实现。
@@ -410,6 +411,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 为 Linux `exit` 节点接入最小 forwarding 与 iptables `MASQUERADE` 工作流
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
 - [x] 提供 Linux 出口节点最小状态验证脚本，用于检查出口节点选择、默认路由切换和 NAT 基础状态
+- [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
 
 ### 一期未实现
 
@@ -420,7 +422,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 完善 Linux 出口节点 forwarding 规则治理与回滚
 - [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
 - [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
-- [ ] 完善 route manager，对路由安装、回滚和变更顺序做统一管理
+- [ ] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
 - [ ] 实现 DNS 策略抽象，至少支持 `local` 和预留 `override`
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入

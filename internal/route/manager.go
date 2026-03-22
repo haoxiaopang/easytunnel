@@ -49,10 +49,18 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 		return routeOrder(desired[i]) < routeOrder(desired[j])
 	})
 
+	installed := make([]platform.Route, 0, len(desired))
 	for _, route := range desired {
 		if err := m.network.InstallRoute(ctx, route); err != nil {
+			for rollbackIndex := len(installed) - 1; rollbackIndex >= 0; rollbackIndex-- {
+				rollbackRoute := installed[rollbackIndex]
+				if removeErr := m.network.RemoveRoute(ctx, rollbackRoute); removeErr != nil {
+					return fmt.Errorf("install route %s: %w (rollback failed for %s: %v)", route.CIDR.String(), err, rollbackRoute.CIDR.String(), removeErr)
+				}
+			}
 			return fmt.Errorf("install route %s: %w", route.CIDR.String(), err)
 		}
+		installed = append(installed, route)
 	}
 
 	desiredSet := make(map[string]struct{}, len(desired))
