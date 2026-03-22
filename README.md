@@ -41,7 +41,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 
 ## 当前实现状态
 
-当前仓库已经完成的是控制面和客户端基础骨架，能够支持项目继续向真正的数据面实现推进。
+当前仓库已经完成控制面、客户端基础骨架，以及 VPS 侧最小 WireGuard 中继骨架，项目已经从“纯控制面原型”进入“可逐步联调的数据面原型”阶段。
 
 已完成的部分：
 
@@ -56,17 +56,18 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 9. 项目当前可以通过 `go build ./...` 编译通过，并能执行 `genkey` 冒烟测试。
 10. 已增加 WireGuard 设备封装、Linux 网络管理器和基础路由管理器。
 11. agent 已经具备“尝试应用配置到 Linux 数据面”的最小路径，在 relay 公钥存在时会开始创建 WireGuard 设备、设置接口地址并安装基础路由。
+12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
+13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
-1. 服务端尚未实现真正的 WireGuard 中继面，因此客户端即便开始创建 WireGuard 设备，也还不能形成真实互通。
-2. Linux 数据面目前只完成最小骨架，尚未覆盖完整回滚、重配置和异常恢复。
-3. Linux 出口节点 forwarding 和 SNAT 逻辑仍未打通到完整工作流。
+1. Linux 数据面目前只完成最小骨架，尚未覆盖完整回滚、重配置和异常恢复。
+2. Linux 出口节点 forwarding 和 SNAT 逻辑仍未打通到完整工作流。
+3. 虽然 server 已具备最小 relay 配置能力，但还缺少真实联调验证、FORWARD 链策略治理和更稳健的清理逻辑。
 4. Windows 的 Wintun 接入仍未实现。
-5. 尚未打通真实的节点间流量转发。
-6. 当前 DNS、服务化运行和稳定性补丁仍未完成。
+5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
-换句话说，当前项目已经完成“一期控制面骨架”和“agent 基础控制循环”，但还没有完成“一期可用组网”。
+换句话说，当前项目已经完成“一期控制面骨架 + Linux 侧最小 relay/agent 数据面基础设施”，但还没有完成“一期可用组网”。
 
 ## 总体架构
 
@@ -201,22 +202,28 @@ SQLite 数据库路径。
 3. `network_cidr`
 覆盖网 CIDR，目前默认 10.10.0.0/24。
 
-4. `relay_endpoint`
+4. `relay_interface_name`
+VPS 上 relay WireGuard 设备名，默认 `easytunnel-relay0`。
+
+5. `relay_endpoint`
 VPS 的公网中继地址，后续客户端建立 WireGuard 时会依赖它。
 
-5. `relay_public_key`
-VPS 中继 WireGuard 公钥。客户端当前在真正尝试应用数据面配置时依赖这个字段。
+6. `relay_public_key`
+VPS 中继 WireGuard 公钥。可以显式填写；如果留空，server 会根据 `relay_private_key_path` 自动生成或推导。
 
-6. `relay_virtual_ip`
+7. `relay_private_key_path`
+VPS 中继 WireGuard 私钥文件路径。server 启动时会自动确保这个文件存在。
+
+8. `relay_virtual_ip`
 VPS 在覆盖网中的虚拟地址，当前默认 10.10.0.1。
 
-7. `bootstrap_tokens`
+9. `bootstrap_tokens`
 允许首次注册使用的 bootstrap token 列表。
 
-8. `heartbeat_interval`
+10. `heartbeat_interval`
 建议的心跳周期。
 
-9. `heartbeat_timeout`
+11. `heartbeat_timeout`
 服务端判断节点超时的阈值。
 
 ### 客户端配置
@@ -320,20 +327,58 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 将节点虚拟 IP 绑定到接口
 3. 安装控制面下发的基础路由
 
-注意：这并不意味着当前已经完成真实组网。因为服务端中继面的 WireGuard 配置和转发路径还没有实现，所以这一步目前更接近“数据面基础设施打底”而不是“可用 VPN”。
+与此同时，server 现在也会尝试：
+
+1. 创建名为 `easytunnel-relay0` 的 relay WireGuard 设备
+2. 绑定 relay 虚拟 IP
+3. 根据已注册节点生成 peer `/32` allowed IP 配置
+4. 开启 IPv4 forwarding
+
+注意：这仍然不代表当前已经完成真实组网。现在缺的是端到端联调、出口节点完整默认路由切换、NAT 工作流、Windows 数据面，以及更稳健的异常恢复能力。
 
 ## 当前已知限制
 
 这些限制在当前版本是已知且预期的：
 
 1. 控制面当前使用 HTTP，尚未接入 TLS。
-2. 当前没有真正创建 WireGuard 设备，也没有真实隧道流量。
-3. 当前的 `config/current` 返回的是控制面视角的目标配置，不会被 agent 真正应用到系统网络层。
-4. 当前没有实现 route manager。
-5. 当前没有实现 Linux forwarding 和 SNAT。
-6. 当前没有实现 Windows Wintun。
-7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试。
+2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
+3. 当前没有完成出口节点完整默认路由切换与回滚。
+4. 当前没有实现 Linux exit 节点完整的 forwarding 和 SNAT 工作流。
+5. 当前没有实现 Windows Wintun。
+6. 当前没有 systemd service 或 Windows service 集成。
+7. 当前没有完整的自动化测试；但仓库已经提供一个最小的 Linux 单机双 namespace 联调脚本。
+
+## 最小联调脚本
+
+仓库现在提供一个单机 Linux 实验脚本：[scripts/dual-node-lab.sh](scripts/dual-node-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 构建 easytunnel 二进制
+2. 创建一个 host bridge 和两个 network namespace
+3. 启动一个本地 server
+4. 在两个 namespace 中分别启动 node-a 和 node-b
+5. 等待节点注册并拿到虚拟 IP
+6. 尝试执行 node-a 与 node-b 之间的 overlay ping
+
+运行方式：
+
+```bash
+sudo bash scripts/dual-node-lab.sh
+```
+
+如果你希望在成功后保留现场，便于手动检查日志、接口和 namespace：
+
+```bash
+sudo bash scripts/dual-node-lab.sh --keep
+```
+
+前置条件：
+
+1. 仅支持 Linux
+2. 需要 root 权限
+3. 需要系统中存在 `ip`、`ping`、`go`
+4. 当前脚本验证的是“server + 两个 Linux client 的最小 overlay 互通”，不覆盖出口节点流量切换
 
 ## 开发路线
 
@@ -374,6 +419,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 接入 wireguard-go 最小封装，支持客户端侧创建 WireGuard 设备并下发基础 peer 配置
 - [x] 实现 Linux 网络管理器最小骨架，支持接口地址设置、基础路由安装和最小 NAT 能力
 - [x] 实现基础 route manager，将控制面返回的路由应用到 Linux 平台
+- [x] 提供 Linux 单机双 namespace 最小联调脚本，用于验证 server 与两个 client 的 overlay 基础互通
 
 ### 一期未实现
 
@@ -402,7 +448,6 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
 - [ ] 补充服务端和客户端单元测试
 - [ ] 补充控制面 API 的集成测试
-- [ ] 补充 Linux 客户端组网联调脚本
 - [ ] 补充出口节点场景验证脚本
 - [ ] 补充 Windows 客户端验证清单
 - [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态

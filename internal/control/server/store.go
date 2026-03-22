@@ -14,12 +14,12 @@ import (
 )
 
 var (
-	ErrInvalidBootstrapToken = errors.New("invalid bootstrap token")
-	ErrNodeAlreadyExists     = errors.New("node already exists")
-	ErrInvalidRole           = errors.New("invalid node role")
-	ErrInvalidPlatform       = errors.New("invalid platform")
+	ErrInvalidBootstrapToken   = errors.New("invalid bootstrap token")
+	ErrNodeAlreadyExists       = errors.New("node already exists")
+	ErrInvalidRole             = errors.New("invalid node role")
+	ErrInvalidPlatform         = errors.New("invalid platform")
 	ErrUnsupportedPlatformRole = errors.New("unsupported platform and role combination")
-	ErrExitNodeNotFound      = errors.New("selected exit node not found")
+	ErrExitNodeNotFound        = errors.New("selected exit node not found")
 )
 
 type Store struct {
@@ -27,6 +27,12 @@ type Store struct {
 	cfg            *config.ServerConfig
 	network        *net.IPNet
 	relayVirtualIP string
+}
+
+type RelayPeer struct {
+	NodeID             string
+	WireGuardPublicKey string
+	VirtualIP          string
 }
 
 func OpenStore(cfg *config.ServerConfig) (*Store, error) {
@@ -309,6 +315,28 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 		return nil, err
 	}
 	return &model.ExitNodeSelectionResponse{SelectedExitNodeID: req.ExitNodeID, Enabled: true, ConfigVersion: version}, nil
+}
+
+func (s *Store) RelayPeers() ([]RelayPeer, error) {
+	rows, err := s.db.Query(`
+SELECT id, wg_public_key, virtual_ip
+FROM nodes
+ORDER BY name ASC
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	peers := make([]RelayPeer, 0)
+	for rows.Next() {
+		var peer RelayPeer
+		if err := rows.Scan(&peer.NodeID, &peer.WireGuardPublicKey, &peer.VirtualIP); err != nil {
+			return nil, err
+		}
+		peers = append(peers, peer)
+	}
+	return peers, rows.Err()
 }
 
 func (s *Store) getNode(nodeID string) (*model.Node, error) {

@@ -15,6 +15,7 @@ import (
 
 	"easytunnel/internal/config"
 	"easytunnel/internal/model"
+	"easytunnel/internal/wgkey"
 
 	_ "modernc.org/sqlite"
 )
@@ -22,16 +23,36 @@ import (
 type Server struct {
 	cfg        *config.ServerConfig
 	store      *Store
+	relay      *RelayManager
 	httpServer *http.Server
 }
 
 func New(cfg *config.ServerConfig) (*Server, error) {
+	privateKey, err := wgkey.EnsurePrivateKey(cfg.RelayPrivateKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("ensure relay private key: %w", err)
+	}
+	publicKey, err := wgkey.PublicFromPrivate(privateKey)
+	if err != nil {
+		return nil, fmt.Errorf("derive relay public key: %w", err)
+	}
+	if cfg.RelayPublicKey == "" {
+		cfg.RelayPublicKey = publicKey
+	} else if cfg.RelayPublicKey != publicKey {
+		return nil, fmt.Errorf("relay_public_key does not match %s", cfg.RelayPrivateKeyPath)
+	}
+
 	store, err := OpenStore(cfg)
 	if err != nil {
 		return nil, err
 	}
+	relay, err := NewRelayManager(cfg, store, privateKey)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
 
-	srv := &Server{cfg: cfg, store: store}
+	srv := &Server{cfg: cfg, store: store, relay: relay}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.handleHealth)
 	mux.HandleFunc("/api/v1/auth/register", srv.handleRegister)
@@ -48,6 +69,12 @@ func New(cfg *config.ServerConfig) (*Server, error) {
 }
 
 func (s *Server) Run(ctx context.Context) error {
+	if s.relay != nil {
+		if err := s.relay.Start(ctx); err != nil {
+			return err
+		}
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -60,17 +87,32 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return s.httpServer.Shutdown(shutdownCtx)
+		err := s.httpServer.Shutdown(shutdownCtx)
+		if closeErr := s.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+		return err
 	case err := <-errCh:
+		if closeErr := s.Close(); closeErr != nil {
+			log.Printf("close server resources: %v", closeErr)
+		}
 		return err
 	}
 }
 
 func (s *Server) Close() error {
-	if s.store != nil {
-		return s.store.Close()
+	var firstErr error
+	if s.relay != nil {
+		if err := s.relay.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.store != nil {
+		if err := s.store.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -103,6 +145,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp.HeartbeatMillis = s.cfg.HeartbeatInterval.Milliseconds()
+	if s.relay != nil {
+		if err := s.relay.Sync(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusCreated, resp)
 }
 

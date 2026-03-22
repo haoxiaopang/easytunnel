@@ -1,8 +1,10 @@
 listen_address: ":8443"
 database_path: "./easytunnel.db"
 network_cidr: "10.10.0.0/24"
+relay_interface_name: "easytunnel-relay0"
 relay_endpoint: "82.156.217.146:51820"
 relay_public_key: "replace-with-relay-public-key"
+relay_private_key_path: "./easytunnel-relay.key"
 relay_virtual_ip: "10.10.0.1"
 bootstrap_tokens:
   - "replace-with-bootstrap-token-1"

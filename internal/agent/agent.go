@@ -19,15 +19,15 @@ import (
 type State string
 
 const (
-	StateIdle         State = "idle"
-	StateInitializing State = "initializing"
-	StateRegistering  State = "registering"
-	StateConfiguring  State = "configuring"
-	StateConnected    State = "connected"
+	StateIdle          State = "idle"
+	StateInitializing  State = "initializing"
+	StateRegistering   State = "registering"
+	StateConfiguring   State = "configuring"
+	StateConnected     State = "connected"
 	StateReconfiguring State = "reconfiguring"
-	StateDisconnected State = "disconnected"
-	StateShuttingDown State = "shutting_down"
-	StateError        State = "error"
+	StateDisconnected  State = "disconnected"
+	StateShuttingDown  State = "shutting_down"
+	StateError         State = "error"
 )
 
 type Runner struct {
@@ -44,12 +44,12 @@ type Runner struct {
 func New(cfg *config.ClientConfig) *Runner {
 	network := platform.NewNetworkManager(cfg.Platform)
 	return &Runner{
-		cfg:    cfg,
-		store:  state.New(cfg.StatePath),
-		client: controlclient.New(cfg.ControlURL),
+		cfg:     cfg,
+		store:   state.New(cfg.StatePath),
+		client:  controlclient.New(cfg.ControlURL),
 		network: network,
-		routes: route.New(network, defaultInterfaceName),
-		state:  StateIdle,
+		routes:  route.New(network, defaultInterfaceName),
+		state:   StateIdle,
 	}
 }
 
@@ -212,6 +212,14 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 			return err
 		}
 		r.wgDevice = device
+	} else {
+		if err := r.wgDevice.ApplyConfig(wg.Config{
+			InterfaceName: defaultInterfaceName,
+			PrivateKey:    privateKey,
+			Peers:         []wg.PeerConfig{peer},
+		}); err != nil {
+			return err
+		}
 	}
 
 	vpnIP := net.ParseIP(cfgResp.Self.VirtualIP)

@@ -6,4 +6,5 @@ bin/
 *.test
 easytunnel
 easytunnel.key
+easytunnel-relay.key
 easytunnel-state.json

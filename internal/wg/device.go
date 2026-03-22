@@ -46,21 +46,13 @@ func New(cfg Config) (*Device, error) {
 	logger := device.NewLogger(device.LogLevelSilent, "easytunnel: ")
 	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), logger)
 
-	configText, err := buildUAPIConfig(cfg)
-	if err != nil {
-		dev.Close()
+	wrapped := &Device{name: cfg.InterfaceName, tunDev: tunDev, dev: dev}
+	if err := wrapped.ApplyConfig(cfg); err != nil {
+		_ = wrapped.Close()
 		return nil, err
 	}
-	if err := dev.IpcSet(configText); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("configure wireguard device: %w", err)
-	}
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("bring wireguard device up: %w", err)
-	}
 
-	return &Device{name: cfg.InterfaceName, tunDev: tunDev, dev: dev}, nil
+	return wrapped, nil
 }
 
 func (d *Device) Close() error {
@@ -75,6 +67,23 @@ func (d *Device) Close() error {
 
 func (d *Device) InterfaceName() string {
 	return d.name
+}
+
+func (d *Device) ApplyConfig(cfg Config) error {
+	if d.dev == nil {
+		return fmt.Errorf("wireguard device is not initialized")
+	}
+	configText, err := buildUAPIConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if err := d.dev.IpcSet(configText); err != nil {
+		return fmt.Errorf("configure wireguard device: %w", err)
+	}
+	if err := d.dev.Up(); err != nil {
+		return fmt.Errorf("bring wireguard device up: %w", err)
+	}
+	return nil
 }
 
 func buildUAPIConfig(cfg Config) (string, error) {

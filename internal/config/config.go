@@ -11,16 +11,18 @@ import (
 )
 
 type ServerConfig struct {
-	ListenAddress      string        `yaml:"listen_address"`
-	DatabasePath       string        `yaml:"database_path"`
-	NetworkCIDR        string        `yaml:"network_cidr"`
-	RelayEndpoint      string        `yaml:"relay_endpoint"`
-	RelayPublicKey     string        `yaml:"relay_public_key"`
-	RelayVirtualIP     string        `yaml:"relay_virtual_ip"`
-	BootstrapTokens    []string      `yaml:"bootstrap_tokens"`
-	HeartbeatInterval  time.Duration `yaml:"heartbeat_interval"`
-	HeartbeatTimeout   time.Duration `yaml:"heartbeat_timeout"`
-	ControlPlaneDomain string        `yaml:"control_plane_domain"`
+	ListenAddress       string        `yaml:"listen_address"`
+	DatabasePath        string        `yaml:"database_path"`
+	NetworkCIDR         string        `yaml:"network_cidr"`
+	RelayInterfaceName  string        `yaml:"relay_interface_name"`
+	RelayEndpoint       string        `yaml:"relay_endpoint"`
+	RelayPublicKey      string        `yaml:"relay_public_key"`
+	RelayPrivateKeyPath string        `yaml:"relay_private_key_path"`
+	RelayVirtualIP      string        `yaml:"relay_virtual_ip"`
+	BootstrapTokens     []string      `yaml:"bootstrap_tokens"`
+	HeartbeatInterval   time.Duration `yaml:"heartbeat_interval"`
+	HeartbeatTimeout    time.Duration `yaml:"heartbeat_timeout"`
+	ControlPlaneDomain  string        `yaml:"control_plane_domain"`
 }
 
 type ClientConfig struct {
@@ -55,8 +57,14 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	if cfg.NetworkCIDR == "" {
 		cfg.NetworkCIDR = "10.10.0.0/24"
 	}
+	if cfg.RelayInterfaceName == "" {
+		cfg.RelayInterfaceName = filepath.Clean("easytunnel-relay0")
+	}
 	if cfg.RelayVirtualIP == "" {
 		cfg.RelayVirtualIP = "10.10.0.1"
+	}
+	if cfg.RelayPrivateKeyPath == "" {
+		cfg.RelayPrivateKeyPath = filepath.Clean("easytunnel-relay.key")
 	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 30 * time.Second
