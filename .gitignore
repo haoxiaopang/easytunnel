@@ -8,3 +8,5 @@ easytunnel
 easytunnel.key
 easytunnel-relay.key
 easytunnel-state.json
+.tmp
+configs/real-env/*

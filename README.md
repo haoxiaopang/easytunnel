@@ -306,39 +306,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 5. 当前 relay 虽然已经会在启动和重同步时清理自己管理的 exit 策略路由，但因为仍是“单 relay WireGuard 设备 + peer AllowedIPs 分流”的最小模型，所以同一时间只支持一个被激活的 exit 节点；如果不同客户端同时选择不同 exit 节点，控制面会明确拒绝。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供两个 Linux 单机实验脚本，分别验证基础 overlay 互通和出口节点真实出网路径。
-
-## 最小联调脚本
-
-仓库现在提供一个单机 Linux 实验脚本：[scripts/dual-node-lab.sh](scripts/dual-node-lab.sh)
-
-这个脚本会在一台 Linux 主机上完成下面这些动作：
-
-1. 直接使用已存在的 [bin/easytunnel](bin/easytunnel) 二进制
-2. 创建一个 host bridge 和两个 network namespace
-3. 启动一个本地 server
-4. 在两个 namespace 中分别启动 node-a 和 node-b
-5. 等待节点注册并拿到虚拟 IP
-6. 尝试执行 node-a 与 node-b 之间的 overlay ping
-
-运行方式：
-
-```bash
-sudo bash scripts/dual-node-lab.sh
-```
-
-如果你希望在成功后保留现场，便于手动检查日志、接口和 namespace：
-
-```bash
-sudo bash scripts/dual-node-lab.sh --keep
-```
-
-前置条件：
-
-1. 仅支持 Linux
-2. 需要 root 权限
-3. 需要系统中存在 `ip`、`ping`、`go`
-4. 当前脚本验证的是“server + 两个 Linux client 的最小 overlay 互通”，不覆盖出口节点流量切换
+8. 当前没有完整的自动化测试；但仓库已经提供一个 Linux 单机实验脚本，用于验证基础 overlay 互通、出口节点选择、默认路由切换以及真实 HTTP 出网路径。
 
 ## 出口节点脚本
 
@@ -413,18 +381,18 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 接入 wireguard-go 最小封装，支持客户端侧创建 WireGuard 设备并下发基础 peer 配置
 - [x] 实现 Linux 网络管理器最小骨架，支持接口地址设置、基础路由安装和最小 NAT 能力
 - [x] 实现基础 route manager，将控制面返回的路由应用到 Linux 平台
-- [x] 提供 Linux 单机双 namespace 最小联调脚本，用于验证 server 与两个 client 的 overlay 基础互通
 - [x] 将 `preferred_exit_node` 接入 agent 行为，可自动同步出口节点选择
 - [x] 为 Linux `exit` 节点接入最小 forwarding 与 iptables `MASQUERADE` 工作流
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
-- [x] 提供 Linux 出口节点最小状态验证脚本，用于检查出口节点选择、默认路由切换和 NAT 基础状态
+- [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
+- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 exit 策略路由
 
 ### 一期未实现
 
 - [ ] 在 agent 中应用控制面下发的 peer 配置，而不只是保存配置版本
-- [ ] 让服务端真正运行 WireGuard 中继面，为客户端提供可互通的真实数据平面
 - [ ] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
+- [ ] 继续完善服务端 WireGuard 中继面的异常恢复、清理回滚和多出口并发能力
 - [ ] 完善 Linux 出口节点默认路由切换时的回滚与异常恢复，确保到 VPS 公网 IP 的直连始终可恢复
 - [ ] 完善 Linux 出口节点 forwarding 规则治理与回滚
 - [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制

@@ -15,14 +15,15 @@ import (
 )
 
 type RelayManager struct {
-	cfg        *config.ServerConfig
-	store      *Store
-	network    platform.NetworkManager
-	privateKey string
-	device     *wg.Device
+	cfg               *config.ServerConfig
+	store             *Store
+	network           platform.NetworkManager
+	privateKey        string
+	device            *wg.Device
+	appliedPeers      []wg.PeerConfig
 	appliedExitRoutes []relayExitRoute
-	mu         sync.Mutex
-	closed     bool
+	mu                sync.Mutex
+	closed            bool
 }
 
 const (
@@ -162,49 +163,55 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 			PersistentKeepalive: 25,
 		})
 	}
-	if err := m.device.ApplyConfig(wg.Config{
-		InterfaceName: m.cfg.RelayInterfaceName,
-		PrivateKey:    m.privateKey,
-		ListenPort:    mustRelayListenPort(m.cfg.RelayEndpoint),
-		Peers:         wgPeers,
-	}); err != nil {
+	desiredExitRoutes, err := buildDesiredExitRoutes(selections)
+	if err != nil {
+		return err
+	}
+	previousPeers := clonePeerConfigs(m.appliedPeers)
+	previousExitRoutes := cloneExitRoutes(m.appliedExitRoutes)
+	if err := m.applyPeerConfigLocked(wgPeers); err != nil {
 		return fmt.Errorf("apply relay peer config: %w", err)
 	}
 	if err := m.setRelayAddress(ctx); err != nil {
+		if rollbackErr := m.applyPeerConfigLocked(previousPeers); rollbackErr != nil {
+			return fmt.Errorf("set relay interface address: %w (rollback peers failed: %v)", err, rollbackErr)
+		}
+		m.appliedPeers = previousPeers
 		return err
 	}
-	if err := m.syncExitRoutesLocked(selections); err != nil {
+	if err := m.replaceExitRoutesLocked(desiredExitRoutes); err != nil {
+		rollbackErr := m.rollbackSyncLocked(previousPeers, previousExitRoutes)
+		if rollbackErr != nil {
+			return fmt.Errorf("sync relay exit routes: %w (rollback failed: %v)", err, rollbackErr)
+		}
 		return fmt.Errorf("sync relay exit routes: %w", err)
 	}
+	m.appliedPeers = clonePeerConfigs(wgPeers)
 	return nil
 }
 
-func (m *RelayManager) syncExitRoutesLocked(selections []RelayExitSelection) error {
+func (m *RelayManager) replaceExitRoutesLocked(desired []relayExitRoute) error {
+	previous := cloneExitRoutes(m.appliedExitRoutes)
 	if err := m.clearManagedExitRoutesLocked(); err != nil {
 		return err
 	}
 
-	desired := make([]relayExitRoute, 0, len(selections))
-	installed := make([]relayExitRoute, 0, len(selections))
-	for _, selection := range selections {
-		route, err := relayExitRouteForClient(selection.ClientVirtualIP)
-		if err != nil {
-			return err
-		}
-		desired = append(desired, route)
-
+	installed := make([]relayExitRoute, 0, len(desired))
+	for _, route := range desired {
 		rule, err := buildExitRule(route)
 		if err != nil {
+			_ = m.restoreExitRoutesLocked(previous)
 			return err
 		}
 		if err := netlink.RuleAdd(rule); err != nil && !isNetlinkExist(err) {
-			return fmt.Errorf("add policy rule for %s: %w", selection.ClientVirtualIP, err)
+			_ = m.restoreExitRoutesLocked(previous)
+			return fmt.Errorf("add policy rule for %s: %w", route.SourceCIDR, err)
 		}
 
 		defaultRoute := netlink.Route{LinkIndex: 0, Dst: nil, Table: route.Table}
 		link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
 		if err != nil {
-			_ = m.clearManagedExitRoutesLocked()
+			_ = m.restoreExitRoutesLocked(previous)
 			return fmt.Errorf("lookup relay interface %q: %w", m.cfg.RelayInterfaceName, err)
 		}
 		defaultCIDR := relayDefaultCIDR()
@@ -212,13 +219,38 @@ func (m *RelayManager) syncExitRoutesLocked(selections []RelayExitSelection) err
 		defaultRoute.Dst = defaultCIDR
 		defaultRoute.Scope = netlink.SCOPE_UNIVERSE
 		if err := netlink.RouteReplace(&defaultRoute); err != nil {
-			_ = m.clearManagedExitRoutesLocked()
-			return fmt.Errorf("install relay default route for %s: %w", selection.ClientVirtualIP, err)
+			_ = m.restoreExitRoutesLocked(previous)
+			return fmt.Errorf("install relay default route for %s: %w", route.SourceCIDR, err)
 		}
 		installed = append(installed, route)
 	}
 
-	m.appliedExitRoutes = desired
+	m.appliedExitRoutes = cloneExitRoutes(installed)
+	return nil
+}
+
+func (m *RelayManager) restoreExitRoutesLocked(routes []relayExitRoute) error {
+	if err := m.clearManagedExitRoutesLocked(); err != nil {
+		return err
+	}
+	for _, route := range routes {
+		rule, err := buildExitRule(route)
+		if err != nil {
+			return err
+		}
+		if err := netlink.RuleAdd(rule); err != nil && !isNetlinkExist(err) {
+			return fmt.Errorf("restore policy rule for %s: %w", route.SourceCIDR, err)
+		}
+		link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
+		if err != nil {
+			return fmt.Errorf("lookup relay interface %q during restore: %w", m.cfg.RelayInterfaceName, err)
+		}
+		defaultRoute := netlink.Route{Table: route.Table, LinkIndex: link.Attrs().Index, Dst: relayDefaultCIDR(), Scope: netlink.SCOPE_UNIVERSE}
+		if err := netlink.RouteReplace(&defaultRoute); err != nil {
+			return fmt.Errorf("restore relay default route for %s: %w", route.SourceCIDR, err)
+		}
+	}
+	m.appliedExitRoutes = cloneExitRoutes(routes)
 	return nil
 }
 
@@ -248,6 +280,72 @@ func (m *RelayManager) clearManagedExitRoutesLocked() error {
 	}
 	m.appliedExitRoutes = nil
 	return nil
+}
+
+func (m *RelayManager) rollbackSyncLocked(previousPeers []wg.PeerConfig, previousExitRoutes []relayExitRoute) error {
+	if err := m.applyPeerConfigLocked(previousPeers); err != nil {
+		return fmt.Errorf("restore relay peers: %w", err)
+	}
+	m.appliedPeers = clonePeerConfigs(previousPeers)
+	if err := m.setRelayAddress(context.Background()); err != nil {
+		return fmt.Errorf("restore relay address: %w", err)
+	}
+	if err := m.restoreExitRoutesLocked(previousExitRoutes); err != nil {
+		return fmt.Errorf("restore relay exit routes: %w", err)
+	}
+	return nil
+}
+
+func (m *RelayManager) applyPeerConfigLocked(peers []wg.PeerConfig) error {
+	if err := m.device.ApplyConfig(wg.Config{
+		InterfaceName: m.cfg.RelayInterfaceName,
+		PrivateKey:    m.privateKey,
+		ListenPort:    mustRelayListenPort(m.cfg.RelayEndpoint),
+		Peers:         peers,
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func buildDesiredExitRoutes(selections []RelayExitSelection) ([]relayExitRoute, error) {
+	desired := make([]relayExitRoute, 0, len(selections))
+	for _, selection := range selections {
+		route, err := relayExitRouteForClient(selection.ClientVirtualIP)
+		if err != nil {
+			return nil, err
+		}
+		desired = append(desired, route)
+	}
+	return desired, nil
+}
+
+func cloneExitRoutes(routes []relayExitRoute) []relayExitRoute {
+	if len(routes) == 0 {
+		return nil
+	}
+	cloned := make([]relayExitRoute, len(routes))
+	copy(cloned, routes)
+	return cloned
+}
+
+func clonePeerConfigs(peers []wg.PeerConfig) []wg.PeerConfig {
+	if len(peers) == 0 {
+		return nil
+	}
+	cloned := make([]wg.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		copyPeer := wg.PeerConfig{
+			PublicKey:           peer.PublicKey,
+			Endpoint:            peer.Endpoint,
+			PersistentKeepalive: peer.PersistentKeepalive,
+		}
+		if len(peer.AllowedIPs) > 0 {
+			copyPeer.AllowedIPs = append([]string(nil), peer.AllowedIPs...)
+		}
+		cloned = append(cloned, copyPeer)
+	}
+	return cloned
 }
 
 func (m *RelayManager) clearManagedRulesLocked() error {
