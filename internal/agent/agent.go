@@ -71,6 +71,12 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err := r.teardownExitServices(context.Background()); err != nil {
 			log.Printf("teardown exit services: %v", err)
 		}
+		if r.wgDevice != nil {
+			if err := r.wgDevice.Close(); err != nil {
+				log.Printf("close wireguard device: %v", err)
+			}
+			r.wgDevice = nil
+		}
 		if err := r.network.Close(); err != nil {
 			log.Printf("close network manager: %v", err)
 		}
@@ -154,11 +160,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			r.state = StateShuttingDown
-			if r.wgDevice != nil {
-				if err := r.wgDevice.Close(); err != nil {
-					log.Printf("close wireguard device: %v", err)
-				}
-			}
 			log.Printf("agent shutting down")
 			return nil
 		case <-ticker.C:

@@ -66,6 +66,9 @@ func (m *linuxManager) RemoveRoute(_ context.Context, route Route) error {
 	if route.Interface != "" {
 		link, err := netlink.LinkByName(route.Interface)
 		if err != nil {
+			if isLinkNotFound(err) {
+				return nil
+			}
 			return fmt.Errorf("lookup route interface %q: %w", route.Interface, err)
 		}
 		linkIndex = link.Attrs().Index
@@ -106,6 +109,14 @@ func (m *linuxManager) LookupRoute(_ context.Context, destination net.IP) (*Rout
 		info.Interface = link.Attrs().Name
 	}
 	return info, nil
+}
+
+func isLinkNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "link not found") || strings.Contains(message, "not found") || strings.Contains(message, "no such device")
 }
 
 func (m *linuxManager) ApplyDNS(_ context.Context, cfg DNSConfig) error {
