@@ -166,7 +166,7 @@ func (s *Store) RegisterNode(req model.RegisterRequest) (*model.RegisterResponse
 	if err == nil {
 		return nil, ErrNodeAlreadyExists
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 
@@ -246,6 +246,9 @@ func (s *Store) UpdateHeartbeat(nodeID string, req model.HeartbeatRequest) (*mod
 }
 
 func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.ConfigResponse, bool, error) {
+	if err := s.normalizeInvalidExitSelections(); err != nil {
+		return nil, false, err
+	}
 	version, err := s.currentConfigVersion()
 	if err != nil {
 		return nil, false, err
@@ -379,9 +382,11 @@ func (s *Store) RelayExitSelections() ([]RelayExitSelection, error) {
 SELECT c.id, c.virtual_ip, sel.exit_node_id
 FROM exit_node_selections sel
 JOIN nodes c ON c.id = sel.client_node_id
+JOIN nodes e ON e.id = sel.exit_node_id
 WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
+  AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
 ORDER BY c.name ASC
-`)
+`, string(model.RoleExitNode), string(model.PlatformLinux))
 	if err != nil {
 		return nil, err
 	}
@@ -400,10 +405,12 @@ ORDER BY c.name ASC
 
 func (s *Store) activeExitNodes() (map[string]struct{}, error) {
 	rows, err := s.db.Query(`
-SELECT DISTINCT exit_node_id
-FROM exit_node_selections
-WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != ''
-`)
+SELECT DISTINCT sel.exit_node_id
+FROM exit_node_selections sel
+JOIN nodes e ON e.id = sel.exit_node_id
+WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
+  AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
+`, string(model.RoleExitNode), string(model.PlatformLinux))
 	if err != nil {
 		return nil, err
 	}
@@ -423,10 +430,13 @@ WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != ''
 func (s *Store) hasConflictingExitSelection(nodeID, exitNodeID string) (bool, error) {
 	row := s.db.QueryRow(`
 SELECT 1
-FROM exit_node_selections
-WHERE enabled = 1 AND exit_node_id IS NOT NULL AND exit_node_id != '' AND client_node_id != ? AND exit_node_id != ?
+FROM exit_node_selections sel
+JOIN nodes e ON e.id = sel.exit_node_id
+WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
+  AND sel.client_node_id != ? AND sel.exit_node_id != ?
+  AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
 LIMIT 1
-`, nodeID, exitNodeID)
+`, nodeID, exitNodeID, string(model.RoleExitNode), string(model.PlatformLinux))
 	var exists int
 	err := row.Scan(&exists)
 	if err == nil {
@@ -488,7 +498,18 @@ FROM nodes WHERE id != ? ORDER BY name ASC
 func (s *Store) selectedExitNode(nodeID string) (string, bool, error) {
 	var exitID sql.NullString
 	var enabled int
-	err := s.db.QueryRow(`SELECT exit_node_id, enabled FROM exit_node_selections WHERE client_node_id = ?`, nodeID).Scan(&exitID, &enabled)
+	err := s.db.QueryRow(`
+SELECT sel.exit_node_id, sel.enabled
+FROM exit_node_selections sel
+LEFT JOIN nodes e ON e.id = sel.exit_node_id
+WHERE sel.client_node_id = ?
+  AND (
+    sel.enabled = 0
+    OR sel.exit_node_id IS NULL
+    OR sel.exit_node_id = ''
+    OR (e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1)
+  )
+`, nodeID, string(model.RoleExitNode), string(model.PlatformLinux)).Scan(&exitID, &enabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", false, nil
@@ -523,6 +544,47 @@ ON CONFLICT(client_node_id) DO UPDATE SET exit_node_id = excluded.exit_node_id, 
 		return 0, err
 	}
 	return version, nil
+}
+
+func (s *Store) normalizeInvalidExitSelections() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.Exec(`
+UPDATE exit_node_selections AS sel
+SET exit_node_id = NULL,
+    enabled = 0,
+    updated_at = ?
+WHERE sel.exit_node_id IS NOT NULL
+  AND sel.exit_node_id != ''
+  AND NOT EXISTS (
+    SELECT 1
+    FROM nodes e
+    WHERE e.id = sel.exit_node_id
+      AND e.role = ?
+      AND e.platform = ?
+      AND e.advertise_exit_node = 1
+  )
+`, time.Now().Unix(), string(model.RoleExitNode), string(model.PlatformLinux))
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return tx.Commit()
+	}
+
+	if _, err := s.bumpConfigVersion(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) allocateVirtualIP(tx *sql.Tx) (string, error) {

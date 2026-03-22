@@ -103,8 +103,9 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) Close() error {
 	var firstErr error
 	if s.relay != nil {
-		if err := s.relay.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		closeErr := s.relay.Close()
+		if closeErr != nil {
+			firstErr = closeErr
 		}
 	}
 	if s.store != nil {
@@ -237,8 +238,11 @@ func (s *Server) handleExitSelection(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.store.SetExitNode(nodeID, req)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, ErrExitNodeNotFound) || errors.Is(err, ErrExitNodeConflict) {
-			status = http.StatusBadRequest
+		if errors.Is(err, ErrExitNodeNotFound) {
+			status = http.StatusNotFound
+		}
+		if errors.Is(err, ErrExitNodeConflict) {
+			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error())
 		return

@@ -1,3 +1,5 @@
+//go:build linux
+
 package server
 
 import (
@@ -147,6 +149,9 @@ func (m *RelayManager) setRelayAddress(ctx context.Context) error {
 }
 
 func (m *RelayManager) syncLocked(ctx context.Context) error {
+	if err := m.store.normalizeInvalidExitSelections(); err != nil {
+		return fmt.Errorf("normalize invalid exit selections: %w", err)
+	}
 	peers, err := m.store.RelayPeers()
 	if err != nil {
 		return fmt.Errorf("load relay peers: %w", err)
@@ -192,41 +197,100 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 
 func (m *RelayManager) replaceExitRoutesLocked(desired []relayExitRoute) error {
 	previous := cloneExitRoutes(m.appliedExitRoutes)
-	if err := m.clearManagedExitRoutesLocked(); err != nil {
+	previousByKey := make(map[string]relayExitRoute, len(previous))
+	for _, route := range previous {
+		previousByKey[relayExitRouteKey(route)] = route
+	}
+	desiredByKey := make(map[string]relayExitRoute, len(desired))
+	for _, route := range desired {
+		desiredByKey[relayExitRouteKey(route)] = route
+	}
+
+	added := make([]relayExitRoute, 0, len(desired))
+	for _, route := range desired {
+		if _, ok := previousByKey[relayExitRouteKey(route)]; ok {
+			continue
+		}
+		if err := m.installExitRouteLocked(route); err != nil {
+			if rollbackErr := m.rollbackExitRouteDiffLocked(added, previous); rollbackErr != nil {
+				return fmt.Errorf("install relay exit route for %s: %w (rollback failed: %v)", route.SourceCIDR, err, rollbackErr)
+			}
+			return fmt.Errorf("install relay exit route for %s: %w", route.SourceCIDR, err)
+		}
+		added = append(added, route)
+	}
+
+	for _, route := range previous {
+		if _, ok := desiredByKey[relayExitRouteKey(route)]; ok {
+			continue
+		}
+		if err := m.removeExitRouteLocked(route); err != nil {
+			if rollbackErr := m.rollbackExitRouteDiffLocked(added, previous); rollbackErr != nil {
+				return fmt.Errorf("remove relay exit route for %s: %w (rollback failed: %v)", route.SourceCIDR, err, rollbackErr)
+			}
+			return fmt.Errorf("remove relay exit route for %s: %w", route.SourceCIDR, err)
+		}
+	}
+
+	m.appliedExitRoutes = cloneExitRoutes(desired)
+	return nil
+}
+
+func (m *RelayManager) installExitRouteLocked(route relayExitRoute) error {
+	rule, err := buildExitRule(route)
+	if err != nil {
 		return err
 	}
-
-	installed := make([]relayExitRoute, 0, len(desired))
-	for _, route := range desired {
-		rule, err := buildExitRule(route)
-		if err != nil {
-			_ = m.restoreExitRoutesLocked(previous)
-			return err
-		}
-		if err := netlink.RuleAdd(rule); err != nil && !isNetlinkExist(err) {
-			_ = m.restoreExitRoutesLocked(previous)
-			return fmt.Errorf("add policy rule for %s: %w", route.SourceCIDR, err)
-		}
-
-		defaultRoute := netlink.Route{LinkIndex: 0, Dst: nil, Table: route.Table}
-		link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
-		if err != nil {
-			_ = m.restoreExitRoutesLocked(previous)
-			return fmt.Errorf("lookup relay interface %q: %w", m.cfg.RelayInterfaceName, err)
-		}
-		defaultCIDR := relayDefaultCIDR()
-		defaultRoute.LinkIndex = link.Attrs().Index
-		defaultRoute.Dst = defaultCIDR
-		defaultRoute.Scope = netlink.SCOPE_UNIVERSE
-		if err := netlink.RouteReplace(&defaultRoute); err != nil {
-			_ = m.restoreExitRoutesLocked(previous)
-			return fmt.Errorf("install relay default route for %s: %w", route.SourceCIDR, err)
-		}
-		installed = append(installed, route)
+	if err := netlink.RuleAdd(rule); err != nil && !isNetlinkExist(err) {
+		return fmt.Errorf("add policy rule: %w", err)
 	}
-
-	m.appliedExitRoutes = cloneExitRoutes(installed)
+	link, err := netlink.LinkByName(m.cfg.RelayInterfaceName)
+	if err != nil {
+		return fmt.Errorf("lookup relay interface %q: %w", m.cfg.RelayInterfaceName, err)
+	}
+	defaultRoute := netlink.Route{
+		Table:     route.Table,
+		LinkIndex: link.Attrs().Index,
+		Dst:       relayDefaultCIDR(),
+		Scope:     netlink.SCOPE_UNIVERSE,
+	}
+	if err := netlink.RouteReplace(&defaultRoute); err != nil {
+		return fmt.Errorf("replace relay default route: %w", err)
+	}
 	return nil
+}
+
+func (m *RelayManager) removeExitRouteLocked(route relayExitRoute) error {
+	rule, err := buildExitRule(route)
+	if err == nil {
+		if delErr := netlink.RuleDel(rule); delErr != nil && !isNetlinkMissing(delErr) {
+			return fmt.Errorf("delete policy rule: %w", delErr)
+		}
+	}
+	defaultRoute := netlink.Route{Table: route.Table, Dst: relayDefaultCIDR()}
+	if delErr := netlink.RouteDel(&defaultRoute); delErr != nil && !isNetlinkMissing(delErr) {
+		return fmt.Errorf("delete relay default route: %w", delErr)
+	}
+	return nil
+}
+
+func (m *RelayManager) rollbackExitRouteDiffLocked(added []relayExitRoute, previous []relayExitRoute) error {
+	var firstErr error
+	for index := len(added) - 1; index >= 0; index-- {
+		route := added[index]
+		if err := m.removeExitRouteLocked(route); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("remove added relay exit route for %s: %w", route.SourceCIDR, err)
+		}
+	}
+	for _, route := range previous {
+		if err := m.installExitRouteLocked(route); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("restore relay exit route for %s: %w", route.SourceCIDR, err)
+		}
+	}
+	if firstErr == nil {
+		m.appliedExitRoutes = cloneExitRoutes(previous)
+	}
+	return firstErr
 }
 
 func (m *RelayManager) restoreExitRoutesLocked(routes []relayExitRoute) error {
@@ -346,6 +410,10 @@ func clonePeerConfigs(peers []wg.PeerConfig) []wg.PeerConfig {
 		cloned = append(cloned, copyPeer)
 	}
 	return cloned
+}
+
+func relayExitRouteKey(route relayExitRoute) string {
+	return fmt.Sprintf("%s|%d|%d", route.SourceCIDR, route.Table, route.Priority)
 }
 
 func (m *RelayManager) clearManagedRulesLocked() error {
