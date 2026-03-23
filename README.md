@@ -55,12 +55,13 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 8. 示例配置文件已经提供。
 9. 项目当前可以通过 `go build ./...` 编译通过，并能执行 `genkey` 冒烟测试。
 10. 已增加 WireGuard 设备封装、Linux 网络管理器和基础路由管理器。
-11. agent 已经开始直接消费控制面下发的 WireGuard peer 配置；在 relay 公钥存在且控制面返回 `wireguard_peers` 时，会创建 WireGuard 设备、应用 peer 配置、设置接口地址并安装基础路由。
+11. agent 已经开始直接消费控制面下发的完整 WireGuard 设备配置；在控制面返回 `wireguard` 配置时，会按其中的接口名、监听参数和 peers 列表创建或更新 WireGuard 设备，并设置接口地址与基础路由。
 12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
 15. Linux `exit` 节点已具备最小 forwarding 与 iptables `MASQUERADE` 工作流。
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、仅恢复 agent 自己开启的 forwarding，以及 NAT 删除前检查。
+17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
@@ -393,8 +394,8 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
 
 - [x] 在 agent 中应用控制面下发的 peer 配置，而不只是保存配置版本
-- [ ] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
-- [ ] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
+- [x] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
+- [x] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
 - [ ] 完善 Linux 出口节点默认路由切换时的回滚与异常恢复，确保到 VPS 公网 IP 的直连始终可恢复
 - [ ] 完善 Linux 出口节点 forwarding 规则治理与回滚
 - [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制

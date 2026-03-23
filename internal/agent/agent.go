@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"strings"
@@ -61,12 +62,19 @@ const defaultInterfaceName = "easytunnel0"
 
 func (r *Runner) Run(ctx context.Context) error {
 	r.state = StateInitializing
+	var localState *state.LocalState
 	if err := r.network.Initialize(ctx); err != nil {
 		return err
 	}
 	defer func() {
 		if err := r.routes.Apply(context.Background(), nil); err != nil {
 			log.Printf("remove managed routes: %v", err)
+		}
+		if localState != nil {
+			localState.RouteSnapshot = r.routes.PersistedSnapshot()
+			if err := r.store.Save(localState); err != nil {
+				log.Printf("save local state after route cleanup: %v", err)
+			}
 		}
 		if err := r.teardownExitServices(context.Background()); err != nil {
 			log.Printf("teardown exit services: %v", err)
@@ -82,9 +90,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}()
 
-	localState, err := r.store.Load()
+	var err error
+	localState, err = r.store.Load()
 	if err != nil {
 		return err
+	}
+	if err := r.routes.PrepareRecovery(localState.RouteSnapshot); err != nil {
+		return fmt.Errorf("prepare route recovery: %w", err)
 	}
 	privateKeyPath := r.cfg.PrivateKeyPath
 	if privateKeyPath == "" {
@@ -146,6 +158,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 		localState.LastAppliedConfigVersion = configResp.Version
 		localState.SelectedExitNodeID = configResp.SelectedExitNodeID
+		localState.RouteSnapshot = r.routes.PersistedSnapshot()
 		if err := r.store.Save(localState); err != nil {
 			return err
 		}
@@ -197,6 +210,7 @@ func (r *Runner) Run(ctx context.Context) error {
 					}
 					localState.LastAppliedConfigVersion = cfgResp.Version
 					localState.SelectedExitNodeID = cfgResp.SelectedExitNodeID
+					localState.RouteSnapshot = r.routes.PersistedSnapshot()
 					if err := r.store.Save(localState); err != nil {
 						return err
 					}
@@ -216,42 +230,30 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 	if cfgResp == nil {
 		return nil
 	}
-	if cfgResp.Relay.PublicKey == "" {
-		log.Printf("relay public key is empty, skip dataplane apply and stay in control-plane-only mode")
-		return nil
-	}
-
-	peers := wireGuardPeersFromConfig(cfgResp)
-	if len(peers) == 0 {
+	wgCfg, ok := wireGuardConfigFromControl(privateKey, cfgResp)
+	if !ok {
 		log.Printf("wireguard peer config is empty, skip dataplane apply and stay in control-plane-only mode")
 		return nil
 	}
 
 	if r.wgDevice == nil {
-		device, err := wg.New(wg.Config{
-			InterfaceName: defaultInterfaceName,
-			PrivateKey:    privateKey,
-			Peers:         peers,
-		})
+		device, err := wg.New(wgCfg)
 		if err != nil {
 			return err
 		}
 		r.wgDevice = device
 	} else {
-		if err := r.wgDevice.ApplyConfig(wg.Config{
-			InterfaceName: defaultInterfaceName,
-			PrivateKey:    privateKey,
-			Peers:         peers,
-		}); err != nil {
+		if err := r.wgDevice.ApplyConfig(wgCfg); err != nil {
 			return err
 		}
 	}
+	r.routes.SetInterfaceName(wgCfg.InterfaceName)
 
 	vpnIP := net.ParseIP(cfgResp.Self.VirtualIP)
 	if vpnIP == nil {
 		return nil
 	}
-	if err := r.network.SetInterfaceAddress(ctx, defaultInterfaceName, vpnIP, 24); err != nil {
+	if err := r.network.SetInterfaceAddress(ctx, wgCfg.InterfaceName, vpnIP, 24); err != nil {
 		return err
 	}
 	if err := r.routes.Apply(ctx, cfgResp.Routes); err != nil {
@@ -415,4 +417,47 @@ func wireGuardPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
 		AllowedIPs:          collectAllowedIPs(cfgResp.Routes),
 		PersistentKeepalive: 25,
 	}}
+}
+
+func wireGuardConfigFromControl(privateKey string, cfgResp *model.ConfigResponse) (wg.Config, bool) {
+	if cfgResp == nil {
+		return wg.Config{}, false
+	}
+	if cfgResp.WireGuard != nil {
+		interfaceName := strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
+		if interfaceName == "" {
+			interfaceName = defaultInterfaceName
+		}
+		peers := make([]wg.PeerConfig, 0, len(cfgResp.WireGuard.Peers))
+		for _, peer := range cfgResp.WireGuard.Peers {
+			if strings.TrimSpace(peer.PublicKey) == "" {
+				continue
+			}
+			peers = append(peers, wg.PeerConfig{
+				PublicKey:           peer.PublicKey,
+				Endpoint:            peer.Endpoint,
+				AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
+				PersistentKeepalive: peer.PersistentKeepalive,
+			})
+		}
+		if len(peers) == 0 {
+			return wg.Config{}, false
+		}
+		return wg.Config{
+			InterfaceName: interfaceName,
+			PrivateKey:    privateKey,
+			ListenPort:    cfgResp.WireGuard.ListenPort,
+			MTU:           cfgResp.WireGuard.MTU,
+			Peers:         peers,
+		}, true
+	}
+	peers := wireGuardPeersFromConfig(cfgResp)
+	if len(peers) == 0 {
+		return wg.Config{}, false
+	}
+	return wg.Config{
+		InterfaceName: defaultInterfaceName,
+		PrivateKey:    privateKey,
+		Peers:         peers,
+	}, true
 }

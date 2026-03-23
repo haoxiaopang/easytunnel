@@ -96,6 +96,13 @@ type WireGuardPeerConfig struct {
 	PersistentKeepalive int      `json:"persistent_keepalive,omitempty"`
 }
 
+type WireGuardConfig struct {
+	InterfaceName string                `json:"interface_name,omitempty"`
+	ListenPort    int                   `json:"listen_port,omitempty"`
+	MTU           int                   `json:"mtu,omitempty"`
+	Peers         []WireGuardPeerConfig `json:"peers"`
+}
+
 type RouteSpec struct {
 	CIDR      string `json:"cidr"`
 	Via       string `json:"via"`
@@ -107,6 +114,7 @@ type ConfigResponse struct {
 	Self               Node                  `json:"self"`
 	Relay              RelayInfo             `json:"relay"`
 	Peers              []PeerInfo            `json:"peers"`
+	WireGuard          *WireGuardConfig      `json:"wireguard,omitempty"`
 	WireGuardPeers     []WireGuardPeerConfig `json:"wireguard_peers,omitempty"`
 	ExitNodes          []PeerInfo            `json:"exit_nodes"`
 	SelectedExitNodeID string                `json:"selected_exit_node_id,omitempty"`

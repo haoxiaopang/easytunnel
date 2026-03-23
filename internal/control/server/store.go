@@ -284,7 +284,11 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			model.RouteSpec{CIDR: "0.0.0.0/0", Via: "relay"},
 		)
 	}
-	wgPeers := s.buildConfigWireGuardPeers(routes)
+	wgConfig := s.buildConfigWireGuardConfig(routes)
+	var wgPeers []model.WireGuardPeerConfig
+	if wgConfig != nil {
+		wgPeers = append(wgPeers, wgConfig.Peers...)
+	}
 
 	return &model.ConfigResponse{
 		Version: version,
@@ -295,6 +299,7 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			VirtualIP: s.cfg.RelayVirtualIP,
 		},
 		Peers:              peers,
+		WireGuard:          wgConfig,
 		WireGuardPeers:     wgPeers,
 		ExitNodes:          exitNodes,
 		SelectedExitNodeID: selectedExit,
@@ -303,7 +308,7 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 	}, true, nil
 }
 
-func (s *Store) buildConfigWireGuardPeers(routes []model.RouteSpec) []model.WireGuardPeerConfig {
+func (s *Store) buildConfigWireGuardConfig(routes []model.RouteSpec) *model.WireGuardConfig {
 	if s.cfg.RelayPublicKey == "" {
 		return nil
 	}
@@ -317,12 +322,15 @@ func (s *Store) buildConfigWireGuardPeers(routes []model.RouteSpec) []model.Wire
 	if len(allowedIPs) == 0 {
 		allowedIPs = append(allowedIPs, s.cfg.NetworkCIDR)
 	}
-	return []model.WireGuardPeerConfig{{
-		PublicKey:           s.cfg.RelayPublicKey,
-		Endpoint:            s.cfg.RelayEndpoint,
-		AllowedIPs:          allowedIPs,
-		PersistentKeepalive: 25,
-	}}
+	return &model.WireGuardConfig{
+		InterfaceName: "easytunnel0",
+		Peers: []model.WireGuardPeerConfig{{
+			PublicKey:           s.cfg.RelayPublicKey,
+			Endpoint:            s.cfg.RelayEndpoint,
+			AllowedIPs:          allowedIPs,
+			PersistentKeepalive: 25,
+		}},
+	}
 }
 
 func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (*model.ExitNodeSelectionResponse, error) {
