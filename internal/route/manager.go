@@ -117,10 +117,88 @@ func (m *Manager) PrepareRecovery(snapshot *PersistedSnapshot) error {
 	return nil
 }
 
+func (m *Manager) Restore(ctx context.Context, snapshot Snapshot) error {
+	currentRecovery := cloneSnapshotPtr(m.recovery)
+	currentApplied := cloneRoutes(m.applied)
+	if len(currentApplied) == 0 && m.recovery != nil {
+		currentApplied = cloneRoutes(m.recovery.AppliedRoutes)
+	}
+	currentHadRelayDefault := hasDefaultRouteOnInterface(currentApplied, m.ifName)
+	targetHadRelayDefault := hasDefaultRouteOnInterface(snapshot.AppliedRoutes, snapshot.InterfaceName)
+	rollbackFallback := cloneRoutePtr(m.defaultFallback)
+
+	targetSet := make(map[string]struct{}, len(snapshot.AppliedRoutes))
+	for _, route := range snapshot.AppliedRoutes {
+		targetSet[routeKey(route)] = struct{}{}
+	}
+	currentSet := make(map[string]struct{}, len(currentApplied))
+	for _, route := range currentApplied {
+		currentSet[routeKey(route)] = struct{}{}
+	}
+
+	toInstall := make([]platform.Route, 0, len(snapshot.AppliedRoutes))
+	for _, route := range snapshot.AppliedRoutes {
+		if _, ok := currentSet[routeKey(route)]; ok {
+			continue
+		}
+		toInstall = append(toInstall, route)
+	}
+	sort.SliceStable(toInstall, func(i, j int) bool {
+		return routeOrder(toInstall[i]) < routeOrder(toInstall[j])
+	})
+
+	toRemove := make([]platform.Route, 0, len(currentApplied))
+	for index := len(currentApplied) - 1; index >= 0; index-- {
+		route := currentApplied[index]
+		if _, ok := targetSet[routeKey(route)]; ok {
+			continue
+		}
+		toRemove = append(toRemove, route)
+	}
+
+	installed := make([]platform.Route, 0, len(toInstall))
+	for _, route := range toInstall {
+		if err := m.network.InstallRoute(ctx, route); err != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, nil, m.Snapshot(), currentRecovery, currentHadRelayDefault, rollbackFallback); rollbackErr != nil {
+				return fmt.Errorf("restore route %s: %w (rollback failed: %v)", route.CIDR.String(), err, rollbackErr)
+			}
+			return fmt.Errorf("restore route %s: %w", route.CIDR.String(), err)
+		}
+		installed = append(installed, route)
+	}
+
+	removed := make([]platform.Route, 0, len(toRemove))
+	for _, route := range toRemove {
+		if err := m.network.RemoveRoute(ctx, route); err != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, m.Snapshot(), currentRecovery, currentHadRelayDefault, rollbackFallback); rollbackErr != nil {
+				return fmt.Errorf("remove current route %s: %w (rollback failed: %v)", route.CIDR.String(), err, rollbackErr)
+			}
+			return fmt.Errorf("remove current route %s: %w", route.CIDR.String(), err)
+		}
+		removed = append(removed, route)
+	}
+
+	if currentHadRelayDefault && !targetHadRelayDefault && rollbackFallback != nil {
+		if err := m.network.InstallRoute(ctx, *rollbackFallback); err != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, m.Snapshot(), currentRecovery, currentHadRelayDefault, rollbackFallback); rollbackErr != nil {
+				return fmt.Errorf("restore fallback default route %s: %w (rollback failed: %v)", rollbackFallback.CIDR.String(), err, rollbackErr)
+			}
+			return fmt.Errorf("restore fallback default route %s: %w", rollbackFallback.CIDR.String(), err)
+		}
+	}
+
+	m.ifName = snapshot.InterfaceName
+	m.applied = cloneRoutes(snapshot.AppliedRoutes)
+	m.defaultFallback = cloneRoutePtr(snapshot.DefaultFallback)
+	m.recovery = nil
+	return nil
+}
+
 func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 	previousSnapshot := m.Snapshot()
 	previousRecovery := cloneSnapshotPtr(m.recovery)
 	baselineApplied := cloneRoutes(m.applied)
+	previousHadRelayDefault := hasDefaultRouteOnInterface(baselineApplied, previousSnapshot.InterfaceName)
 	if len(baselineApplied) == 0 && m.recovery != nil {
 		baselineApplied = cloneRoutes(m.recovery.AppliedRoutes)
 		if m.defaultFallback == nil {
@@ -129,6 +207,7 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 		if m.ifName == "" {
 			m.ifName = m.recovery.InterfaceName
 		}
+		previousHadRelayDefault = hasDefaultRouteOnInterface(baselineApplied, m.ifName)
 	}
 	hasRelayDefault := false
 	desired := make([]platform.Route, 0, len(routes))
@@ -161,10 +240,11 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 	for _, route := range desired {
 		desiredSet[routeKey(route)] = struct{}{}
 	}
-	appliedSet := make(map[string]struct{}, len(m.applied))
-	for _, route := range m.applied {
+	appliedSet := make(map[string]struct{}, len(baselineApplied))
+	for _, route := range baselineApplied {
 		appliedSet[routeKey(route)] = struct{}{}
 	}
+	rollbackFallback := cloneRoutePtr(m.defaultFallback)
 
 	toInstall := make([]platform.Route, 0, len(desired))
 	for _, route := range desired {
@@ -186,7 +266,7 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 	installed := make([]platform.Route, 0, len(toInstall))
 	for _, route := range toInstall {
 		if err := m.network.InstallRoute(ctx, route); err != nil {
-			if rollbackErr := m.rollbackRouteChanges(ctx, installed, nil, previousSnapshot, previousRecovery); rollbackErr != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, nil, previousSnapshot, previousRecovery, previousHadRelayDefault, rollbackFallback); rollbackErr != nil {
 				return fmt.Errorf("install route %s: %w (rollback failed: %v)", route.CIDR.String(), err, rollbackErr)
 			}
 			return fmt.Errorf("install route %s: %w", route.CIDR.String(), err)
@@ -197,7 +277,7 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 	removed := make([]platform.Route, 0, len(toRemove))
 	for _, route := range toRemove {
 		if err := m.network.RemoveRoute(ctx, route); err != nil {
-			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, previousSnapshot, previousRecovery); rollbackErr != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, previousSnapshot, previousRecovery, previousHadRelayDefault, rollbackFallback); rollbackErr != nil {
 				return fmt.Errorf("remove route %s: %w (rollback failed: %v)", route.CIDR.String(), err, rollbackErr)
 			}
 			return fmt.Errorf("remove route %s: %w", route.CIDR.String(), err)
@@ -207,7 +287,7 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 
 	if !hasRelayDefault && m.defaultFallback != nil {
 		if err := m.network.InstallRoute(ctx, *m.defaultFallback); err != nil {
-			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, previousSnapshot, previousRecovery); rollbackErr != nil {
+			if rollbackErr := m.rollbackRouteChanges(ctx, installed, removed, previousSnapshot, previousRecovery, previousHadRelayDefault, rollbackFallback); rollbackErr != nil {
 				return fmt.Errorf("restore default route %s: %w (rollback failed: %v)", m.defaultFallback.CIDR.String(), err, rollbackErr)
 			}
 			return fmt.Errorf("restore default route %s: %w", m.defaultFallback.CIDR.String(), err)
@@ -219,7 +299,7 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 	return nil
 }
 
-func (m *Manager) rollbackRouteChanges(ctx context.Context, installed []platform.Route, removed []platform.Route, previous Snapshot, previousRecovery *Snapshot) error {
+func (m *Manager) rollbackRouteChanges(ctx context.Context, installed []platform.Route, removed []platform.Route, previous Snapshot, previousRecovery *Snapshot, previousHadRelayDefault bool, rollbackFallback *platform.Route) error {
 	var firstErr error
 	for index := len(removed) - 1; index >= 0; index-- {
 		route := removed[index]
@@ -233,11 +313,25 @@ func (m *Manager) rollbackRouteChanges(ctx context.Context, installed []platform
 			firstErr = fmt.Errorf("remove installed route %s: %w", route.CIDR.String(), err)
 		}
 	}
+	if !previousHadRelayDefault && rollbackFallback != nil {
+		if err := m.network.InstallRoute(ctx, *rollbackFallback); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("restore rollback fallback route %s: %w", rollbackFallback.CIDR.String(), err)
+		}
+	}
 	m.ifName = previous.InterfaceName
 	m.applied = cloneRoutes(previous.AppliedRoutes)
 	m.defaultFallback = cloneRoutePtr(previous.DefaultFallback)
 	m.recovery = cloneSnapshotPtr(previousRecovery)
 	return firstErr
+}
+
+func hasDefaultRouteOnInterface(routes []platform.Route, ifName string) bool {
+	for _, route := range routes {
+		if route.Interface == ifName && isDefaultRoute(route) {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneSnapshotPtr(snapshot *Snapshot) *Snapshot {
