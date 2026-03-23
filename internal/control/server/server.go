@@ -134,13 +134,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.store.RegisterNode(req)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, ErrInvalidBootstrapToken) || errors.Is(err, ErrInvalidRole) || errors.Is(err, ErrInvalidPlatform) || errors.Is(err, ErrUnsupportedPlatformRole) {
-			status = http.StatusBadRequest
-		}
-		if errors.Is(err, ErrNodeAlreadyExists) {
-			status = http.StatusConflict
-		}
+		status := statusCodeForControlError(err)
 		writeError(w, status, err.Error())
 		return
 	}
@@ -148,7 +142,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	resp.HeartbeatMillis = s.cfg.HeartbeatInterval.Milliseconds()
 	if s.relay != nil {
 		if err := s.relay.Sync(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, statusCodeForControlError(err), err.Error())
 			return
 		}
 	}
@@ -181,7 +175,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.store.UpdateHeartbeat(nodeID, req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, statusCodeForControlError(err), err.Error())
 		return
 	}
 	resp.NextHeartbeatMillis = s.cfg.HeartbeatInterval.Milliseconds()
@@ -203,10 +197,7 @@ func (s *Server) handleCurrentConfig(w http.ResponseWriter, r *http.Request) {
 	version, _ := strconv.ParseInt(r.URL.Query().Get("version"), 10, 64)
 	configSnapshot, changed, err := s.store.CurrentConfig(nodeID, version)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, sql.ErrNoRows) {
-			status = http.StatusNotFound
-		}
+		status := statusCodeForControlError(err)
 		writeError(w, status, err.Error())
 		return
 	}
@@ -237,23 +228,32 @@ func (s *Server) handleExitSelection(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.store.SetExitNode(nodeID, req)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, ErrExitNodeNotFound) {
-			status = http.StatusNotFound
-		}
-		if errors.Is(err, ErrExitNodeConflict) {
-			status = http.StatusConflict
-		}
+		status := statusCodeForControlError(err)
 		writeError(w, status, err.Error())
 		return
 	}
 	if s.relay != nil {
 		if err := s.relay.Sync(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, statusCodeForControlError(err), err.Error())
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func statusCodeForControlError(err error) int {
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, sql.ErrNoRows), errors.Is(err, ErrExitNodeNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, ErrNodeAlreadyExists), errors.Is(err, ErrExitNodeConflict):
+		return http.StatusConflict
+	case errors.Is(err, ErrInvalidBootstrapToken), errors.Is(err, ErrInvalidRole), errors.Is(err, ErrInvalidPlatform), errors.Is(err, ErrUnsupportedPlatformRole):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 func (s *Server) authenticate(r *http.Request, nodeID string) error {

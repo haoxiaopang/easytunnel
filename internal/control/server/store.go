@@ -20,7 +20,7 @@ var (
 	ErrInvalidPlatform         = errors.New("invalid platform")
 	ErrUnsupportedPlatformRole = errors.New("unsupported platform and role combination")
 	ErrExitNodeNotFound        = errors.New("selected exit node not found")
-	ErrExitNodeConflict        = errors.New("multiple different exit nodes are not supported by the current relay")
+	ErrExitNodeConflict        = errors.New("multiple different exit nodes are not supported by the current single-relay model")
 )
 
 type Store struct {
@@ -375,7 +375,15 @@ func (s *Store) RelayPeers() ([]RelayPeer, error) {
 	if len(activeExitNodes) > 1 {
 		return nil, ErrExitNodeConflict
 	}
+	return s.relayPeersForActiveExitNodes(activeExitNodes)
+}
 
+func (s *Store) RelayBasePeers() ([]RelayPeer, error) {
+	return s.relayPeersForActiveExitNodes(nil)
+}
+
+
+func (s *Store) relayPeersForActiveExitNodes(activeExitNodes map[string]struct{}) ([]RelayPeer, error) {
 	rows, err := s.db.Query(`
 SELECT id, wg_public_key, virtual_ip
 FROM nodes
@@ -393,8 +401,10 @@ ORDER BY name ASC
 			return nil, err
 		}
 		peer.AllowedIPs = []string{peer.VirtualIP + "/32"}
-		if _, ok := activeExitNodes[peer.NodeID]; ok {
+		if activeExitNodes != nil {
+			if _, ok := activeExitNodes[peer.NodeID]; ok {
 			peer.AllowedIPs = append(peer.AllowedIPs, "0.0.0.0/1", "128.0.0.0/1")
+			}
 		}
 		peers = append(peers, peer)
 	}

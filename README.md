@@ -65,9 +65,9 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
-1. Linux 数据面目前只完成最小骨架，虽然已经补了一层最小回滚与幂等保护，但仍未覆盖完整重配置、持久化恢复和崩溃后清理。
+1. Linux 数据面目前已经具备最小可联调闭环，并补上了一层默认路由、FORWARD 规则和 NAT 的回滚与幂等保护，但仍未覆盖完整 shutdown 回滚、持久化恢复和更稳健的异常处理。
 2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 shutdown 全链路回滚和持久化恢复仍未完成。
-3. 虽然 server 已具备最小 relay 配置能力，但还缺少更稳健的清理逻辑和多出口并发能力。
+3. 虽然 server 已具备最小 relay 配置能力，并继续补强了异常恢复与清理回滚，但当前单 relay 数据面模型仍不支持多出口并发。
 4. Windows 的 Wintun 接入仍未实现。
 5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
@@ -129,7 +129,7 @@ agent 主流程、注册、拉配置、心跳和本地 state 管理。
 平台抽象接口。
 
 10. [internal/platform/manager_linux.go](internal/platform/manager_linux.go)
-Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding 和 iptables NAT 的最小能力。
+Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding、FORWARD 规则治理和受控 iptables NAT 能力。
 
 11. [internal/route/manager.go](internal/route/manager.go)
 根据控制面返回的路由目标生成并安装系统路由。
@@ -343,31 +343,46 @@ sudo bash scripts/exit-node-lab.sh --keep
 
 当前还要注意一个实现边界：这个脚本验证的是“单个被激活 exit 节点”的真实出网路径。对于“多个不同 exit 节点同时被不同客户端选中”的场景，当前控制面会直接拒绝，因为 relay 还没有实现多出口并发分流所需的更完整数据面模型。
 
+仓库还提供一个 relay 冲突注入验证脚本：[scripts/relay-conflict-lab.sh](scripts/relay-conflict-lab.sh)
+
+这个脚本会先让节点完成正常注册和单出口选择，再直接向 SQLite 注入“两个不同 client 选择两个不同 exit 节点”的冲突状态，然后重启 server，验证：
+
+1. relay 仍能以安全基线启动
+2. relay 接口仍然存在
+3. 已清理冲突前残留的 exit 策略路由
+
+运行方式：
+
+```bash
+go build -o ./bin/easytunnel ./cmd/easytunnel
+sudo bash scripts/relay-conflict-lab.sh
+```
+
 ## 开发路线
 
-按当前计划，后续工作大体分为六个切片：
+按当前实施进度，工作可以分为六个切片；其中前四个切片已经完成或基本打通，后两个切片仍主要处于待实现状态：
 
 1. Slice A
-配置模型、核心类型、CLI 骨架、state 存储接口。
+已完成配置模型、核心类型、CLI 骨架和本地 state 存储接口。
 
 2. Slice B
-控制面最小实现，包含注册、心跳、配置下发、SQLite 持久化。
+已完成控制面最小实现，包含注册、心跳、配置下发、SQLite 持久化，以及出口节点选择的基础治理。
 
 3. Slice C
-Linux 客户端最小闭环，完成 WireGuard 设备、虚拟 IP、覆盖网互通。
+已完成 Linux 客户端最小闭环，包含 WireGuard 设备、虚拟 IP、覆盖网互通、基础路由应用和控制面重配置状态流转。
 
 4. Slice D
-Linux 出口节点能力，完成 forwarding、SNAT、默认路由切换与回滚。
+已基本打通 Linux 出口节点能力，包含 forwarding、FORWARD 规则治理、受控 NAT、默认路由切换与回滚，以及真实出网验证；后续仍需补 nftables 兼容、shutdown 全链路回滚和更完整恢复能力。
 
 5. Slice E
-Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通。
+Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖网互通；当前仍未开始实际数据面实现。
 
 6. Slice F
-稳定性收尾，补重连、配置重载、重启恢复、故障回滚与验证脚本。
+稳定性收尾，补控制面退避重试、shutdown 清理、重启恢复、更完整的故障回滚与测试体系；当前只完成了其中一部分基础回滚和验证脚本。
 
 ## Todo List
 
-下面的 Todo 以“计划中未实现的功能”为主，同时保留少量已完成项，便于跟踪整体进度。
+下面的 Todo 按“已完成”和“剩余工作”分组，避免同一事项在多个分组中重复出现。
 
 ### 已完成
 
@@ -389,28 +404,19 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
 - [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 exit 策略路由
 
-### 一期未实现
+### 一期剩余工作
 
 下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
 
-- [x] 在 agent 中应用控制面下发的 peer 配置，而不只是保存配置版本
-- [x] 将当前客户端侧 WireGuard 设备配置从“最小 relay peer 模型”扩展到完整的一期工作流
-- [x] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
-- [x] 完善 Linux 出口节点默认路由切换时的回滚与异常恢复，确保到 VPS 公网 IP 的直连始终可恢复
-- [x] 完善 Linux 出口节点 forwarding 规则治理与回滚
-- [x] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
-- [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
-- [ ] 继续完善服务端 WireGuard 中继面的异常恢复、清理回滚和多出口并发能力
-- [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚
-- [ ] 将本地 state 扩展为可保存路由、NAT、DNS 的恢复元数据
-- [ ] 在 agent 中实现重配置流程，将 `connected -> reconfiguring -> connected` 状态真正落地
-- [ ] 在 agent 中实现控制面不可达时的退避重试逻辑，而不只是简单记录 `disconnected`
-- [ ] 实现 DNS 策略抽象，至少支持 `local` 和预留 `override`
-- [ ] 实现控制面节点状态老化逻辑，区分 healthy、unhealthy、stale
-- [ ] 在控制面中补充更完整的配置版本和变更原因记录，而不仅是一个全局递增值
+- [ ] 继续完善服务端 WireGuard 中继面的异常恢复与清理回滚
+- [ ] 为多出口并发设计并实现新的 relay 数据面模型
+- [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
+- [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
+- [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑
+- [ ] 将控制面现有节点状态枚举和心跳时间戳落实为状态老化逻辑，区分 healthy、unhealthy、stale
+- [ ] 在控制面当前全局递增 `config_version` 基础上补充更完整的配置版本和变更原因记录
 - [ ] 补充服务端和客户端单元测试
 - [ ] 补充控制面 API 的集成测试
-- [x] 补充出口节点公网出网场景验证脚本
 - [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
 - [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
@@ -420,6 +426,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [ ] 补充 Windows 客户端验证清单
 - [ ] 支持 Linux 上以 systemd 方式运行
 - [ ] 支持 Windows 上以 service 方式运行
+- [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
 - [ ] 为服务端增加 TLS 支持，避免明文 HTTP
 - [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
 - [ ] 在控制面中增加更严格的安全模型，替换当前简化的 bootstrap token + auth token 方案
@@ -466,6 +473,6 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 
 1. 一个已经开始工作的控制面原型
 2. 一个具备注册和配置同步基础能力的 agent 原型
-3. 一个尚未完成数据面和出口节点能力的组网项目
+3. 一个已经具备最小 Linux 数据面和出口出网能力、但仍需补稳定性和 Windows 支持的组网项目
 
 后续工作的重心非常明确：先把 Linux 数据面做通，再把 Linux 出口节点做稳，最后补 Windows 普通客户端。

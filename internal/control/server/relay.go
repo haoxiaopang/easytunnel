@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -24,6 +25,7 @@ type RelayManager struct {
 	device            *wg.Device
 	appliedPeers      []wg.PeerConfig
 	appliedExitRoutes []relayExitRoute
+	forwardingManaged bool
 	mu                sync.Mutex
 	closed            bool
 }
@@ -70,10 +72,31 @@ func (m *RelayManager) Start(ctx context.Context) error {
 	if err := m.setRelayAddress(ctx); err != nil {
 		return err
 	}
-	if err := m.network.EnableForwarding(ctx); err != nil {
-		return fmt.Errorf("enable ipv4 forwarding: %w", err)
+	forwardingEnabled, err := m.network.ForwardingEnabled(ctx)
+	if err != nil {
+		return fmt.Errorf("check ipv4 forwarding: %w", err)
 	}
-	return m.syncLocked(ctx)
+	if !forwardingEnabled {
+		if err := m.network.EnableForwarding(ctx); err != nil {
+			rollbackErr := m.rollbackStartLocked(ctx)
+			if rollbackErr != nil {
+				return fmt.Errorf("enable ipv4 forwarding: %w (rollback failed: %v)", err, rollbackErr)
+			}
+			return fmt.Errorf("enable ipv4 forwarding: %w", err)
+		}
+		m.forwardingManaged = true
+	}
+	if err := m.syncLocked(ctx); err != nil {
+		if errors.Is(err, ErrExitNodeConflict) {
+			return nil
+		}
+		rollbackErr := m.rollbackStartLocked(ctx)
+		if rollbackErr != nil {
+			return fmt.Errorf("start relay sync: %w (rollback failed: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("start relay sync: %w", err)
+	}
+	return nil
 }
 
 func (m *RelayManager) Sync(ctx context.Context) error {
@@ -96,11 +119,19 @@ func (m *RelayManager) Close() error {
 	}
 	m.closed = true
 	var closeErr error
-	if err := m.clearExitRoutesLocked(); err != nil {
+	if err := m.clearManagedExitRoutesLocked(); err != nil {
 		closeErr = err
 	}
+	if m.forwardingManaged {
+		if err := m.network.DisableForwarding(context.Background()); err != nil && closeErr == nil {
+			closeErr = err
+		}
+		m.forwardingManaged = false
+	}
 	if m.device != nil {
-		closeErr = m.device.Close()
+		if err := m.device.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
 		m.device = nil
 	}
 	if err := m.network.Close(); err != nil && closeErr == nil {
@@ -127,9 +158,31 @@ func (m *RelayManager) ensureDevice(ctx context.Context) error {
 	}
 	m.device = device
 	if err := m.setRelayAddress(ctx); err != nil {
+		_ = device.Close()
+		m.device = nil
 		return err
 	}
 	return nil
+}
+
+func (m *RelayManager) rollbackStartLocked(ctx context.Context) error {
+	var firstErr error
+	if err := m.clearManagedExitRoutesLocked(); err != nil {
+		firstErr = err
+	}
+	if m.device != nil {
+		if err := m.device.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.device = nil
+	}
+	if m.forwardingManaged {
+		if err := m.network.DisableForwarding(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.forwardingManaged = false
+	}
+	return firstErr
 }
 
 func (m *RelayManager) setRelayAddress(ctx context.Context) error {
@@ -154,10 +207,22 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 	}
 	peers, err := m.store.RelayPeers()
 	if err != nil {
+		if errors.Is(err, ErrExitNodeConflict) {
+			if safeErr := m.applySafeRelayStateLocked(ctx); safeErr != nil {
+				return fmt.Errorf("load relay peers: %w (safe fallback failed: %v)", err, safeErr)
+			}
+			return err
+		}
 		return fmt.Errorf("load relay peers: %w", err)
 	}
 	selections, err := m.store.RelayExitSelections()
 	if err != nil {
+		if errors.Is(err, ErrExitNodeConflict) {
+			if safeErr := m.applySafeRelayStateLocked(ctx); safeErr != nil {
+				return fmt.Errorf("load relay exit selections: %w (safe fallback failed: %v)", err, safeErr)
+			}
+			return err
+		}
 		return fmt.Errorf("load relay exit selections: %w", err)
 	}
 	wgPeers := make([]wg.PeerConfig, 0, len(peers))
@@ -172,6 +237,26 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return m.applyDesiredStateLocked(ctx, wgPeers, desiredExitRoutes)
+}
+
+func (m *RelayManager) applySafeRelayStateLocked(ctx context.Context) error {
+	peers, err := m.store.RelayBasePeers()
+	if err != nil {
+		return fmt.Errorf("load relay safe peers: %w", err)
+	}
+	wgPeers := make([]wg.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		wgPeers = append(wgPeers, wg.PeerConfig{
+			PublicKey:           peer.WireGuardPublicKey,
+			AllowedIPs:          peer.AllowedIPs,
+			PersistentKeepalive: 25,
+		})
+	}
+	return m.applyDesiredStateLocked(ctx, wgPeers, nil)
+}
+
+func (m *RelayManager) applyDesiredStateLocked(ctx context.Context, wgPeers []wg.PeerConfig, desiredExitRoutes []relayExitRoute) error {
 	previousPeers := clonePeerConfigs(m.appliedPeers)
 	previousExitRoutes := cloneExitRoutes(m.appliedExitRoutes)
 	if err := m.applyPeerConfigLocked(wgPeers); err != nil {
