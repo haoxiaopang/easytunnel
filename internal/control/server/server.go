@@ -117,7 +117,11 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	payload := map[string]any{"status": "ok"}
+	if s.relay != nil {
+		payload["relay"] = s.relay.Status()
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {

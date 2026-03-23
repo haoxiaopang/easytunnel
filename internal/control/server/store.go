@@ -382,7 +382,6 @@ func (s *Store) RelayBasePeers() ([]RelayPeer, error) {
 	return s.relayPeersForActiveExitNodes(nil)
 }
 
-
 func (s *Store) relayPeersForActiveExitNodes(activeExitNodes map[string]struct{}) ([]RelayPeer, error) {
 	rows, err := s.db.Query(`
 SELECT id, wg_public_key, virtual_ip
@@ -403,7 +402,7 @@ ORDER BY name ASC
 		peer.AllowedIPs = []string{peer.VirtualIP + "/32"}
 		if activeExitNodes != nil {
 			if _, ok := activeExitNodes[peer.NodeID]; ok {
-			peer.AllowedIPs = append(peer.AllowedIPs, "0.0.0.0/1", "128.0.0.0/1")
+				peer.AllowedIPs = append(peer.AllowedIPs, "0.0.0.0/1", "128.0.0.0/1")
 			}
 		}
 		peers = append(peers, peer)

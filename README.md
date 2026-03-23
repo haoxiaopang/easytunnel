@@ -62,6 +62,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 15. Linux `exit` 节点已具备最小 forwarding 与受控 NAT 工作流；在可确定出口源地址时使用 iptables `SNAT`，否则回退到 `MASQUERADE`。
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
+18. server 侧 relay 在检测到“不同客户端同时选择不同 exit 节点”的当前模型冲突时，已经可以回落到仅保留 `/32` peer 的安全基线，并清理残留 exit 策略路由；同时已提供对应冲突注入验证脚本。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
@@ -351,6 +352,8 @@ sudo bash scripts/exit-node-lab.sh --keep
 2. relay 接口仍然存在
 3. 已清理冲突前残留的 exit 策略路由
 
+当 relay 因这种冲突进入安全基线时，`/health` 仍会返回整体存活状态，但会额外携带 `relay.mode=safe-baseline` 和对应 `reason`，用于区分“服务可用但 relay 已降级”与“relay 正常转发”两种状态。
+
 运行方式：
 
 ```bash
@@ -403,6 +406,7 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 - [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
 - [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 exit 策略路由
+- [x] 提供 relay 冲突注入验证脚本，并验证冲突场景下 relay 安全基线回落、接口存活与 exit 策略路由清理
 
 ### 一期剩余工作
 

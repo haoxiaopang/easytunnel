@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -25,6 +26,8 @@ type RelayManager struct {
 	device            *wg.Device
 	appliedPeers      []wg.PeerConfig
 	appliedExitRoutes []relayExitRoute
+	mode              string
+	modeReason        string
 	forwardingManaged bool
 	mu                sync.Mutex
 	closed            bool
@@ -33,7 +36,17 @@ type RelayManager struct {
 const (
 	relayExitTableMin = 20000
 	relayExitTableMax = 20255
+	relayModeNormal   = "normal"
+	relayModeSafeBase = "safe-baseline"
 )
+
+type RelayStatus struct {
+	Mode              string `json:"mode"`
+	Reason            string `json:"reason,omitempty"`
+	AppliedPeerCount  int    `json:"applied_peer_count"`
+	AppliedRouteCount int    `json:"applied_exit_route_count"`
+	ForwardingManaged bool   `json:"forwarding_managed"`
+}
 
 type relayExitRoute struct {
 	SourceCIDR string
@@ -53,6 +66,7 @@ func NewRelayManager(cfg *config.ServerConfig, store *Store, privateKey string) 
 		store:      store,
 		network:    platform.NewNetworkManager("linux"),
 		privateKey: privateKey,
+		mode:       relayModeNormal,
 	}, nil
 }
 
@@ -137,7 +151,21 @@ func (m *RelayManager) Close() error {
 	if err := m.network.Close(); err != nil && closeErr == nil {
 		closeErr = err
 	}
+	m.mode = relayModeNormal
+	m.modeReason = ""
 	return closeErr
+}
+
+func (m *RelayManager) Status() RelayStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return RelayStatus{
+		Mode:              m.mode,
+		Reason:            m.modeReason,
+		AppliedPeerCount:  len(m.appliedPeers),
+		AppliedRouteCount: len(m.appliedExitRoutes),
+		ForwardingManaged: m.forwardingManaged,
+	}
 }
 
 func (m *RelayManager) ensureDevice(ctx context.Context) error {
@@ -211,6 +239,8 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 			if safeErr := m.applySafeRelayStateLocked(ctx); safeErr != nil {
 				return fmt.Errorf("load relay peers: %w (safe fallback failed: %v)", err, safeErr)
 			}
+			m.setModeLocked(relayModeSafeBase, err.Error())
+			log.Printf("relay entered safe-baseline mode: %v", err)
 			return err
 		}
 		return fmt.Errorf("load relay peers: %w", err)
@@ -221,6 +251,8 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 			if safeErr := m.applySafeRelayStateLocked(ctx); safeErr != nil {
 				return fmt.Errorf("load relay exit selections: %w (safe fallback failed: %v)", err, safeErr)
 			}
+			m.setModeLocked(relayModeSafeBase, err.Error())
+			log.Printf("relay entered safe-baseline mode: %v", err)
 			return err
 		}
 		return fmt.Errorf("load relay exit selections: %w", err)
@@ -237,7 +269,14 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return m.applyDesiredStateLocked(ctx, wgPeers, desiredExitRoutes)
+	if err := m.applyDesiredStateLocked(ctx, wgPeers, desiredExitRoutes); err != nil {
+		return err
+	}
+	if m.mode != relayModeNormal || m.modeReason != "" {
+		log.Printf("relay resumed normal mode: peers=%d exit-routes=%d", len(wgPeers), len(desiredExitRoutes))
+	}
+	m.setModeLocked(relayModeNormal, "")
+	return nil
 }
 
 func (m *RelayManager) applySafeRelayStateLocked(ctx context.Context) error {
@@ -254,6 +293,11 @@ func (m *RelayManager) applySafeRelayStateLocked(ctx context.Context) error {
 		})
 	}
 	return m.applyDesiredStateLocked(ctx, wgPeers, nil)
+}
+
+func (m *RelayManager) setModeLocked(mode, reason string) {
+	m.mode = mode
+	m.modeReason = reason
 }
 
 func (m *RelayManager) applyDesiredStateLocked(ctx context.Context, wgPeers []wg.PeerConfig, desiredExitRoutes []relayExitRoute) error {
