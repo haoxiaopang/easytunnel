@@ -52,6 +52,14 @@ require_cmd() {
 cleanup() {
   set +e
 
+  if [[ "$KEEP_LAB" == "1" ]]; then
+    log "保留实验现场: $LAB_DIR"
+    log "保留的 namespace: $NS_A $NS_B $NS_WAN"
+    log "保留的 bridge: $BRIDGE_NAME $WAN_BRIDGE_NAME"
+    log "手工清理命令: sudo ip netns del $NS_A; sudo ip netns del $NS_B; sudo ip netns del $NS_WAN; sudo ip link del $BRIDGE_NAME; sudo ip link del $WAN_BRIDGE_NAME; sudo rm -rf $LAB_DIR"
+    return
+  fi
+
   if [[ -n "$AGENT_A_PID" ]]; then kill "$AGENT_A_PID" >/dev/null 2>&1; fi
   if [[ -n "$AGENT_B_PID" ]]; then kill "$AGENT_B_PID" >/dev/null 2>&1; fi
   if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" >/dev/null 2>&1; fi
@@ -63,11 +71,7 @@ cleanup() {
   ip link del "$BRIDGE_NAME" >/dev/null 2>&1
   ip link del "$WAN_BRIDGE_NAME" >/dev/null 2>&1
 
-  if [[ "$KEEP_LAB" != "1" ]]; then
-    rm -rf "$LAB_DIR"
-  else
-    log "保留实验目录: $LAB_DIR"
-  fi
+  rm -rf "$LAB_DIR"
 }
 
 on_exit() {
@@ -220,6 +224,23 @@ wait_for_file_value() {
   return 1
 }
 
+wait_for_config_version() {
+  local file_path=$1
+  local expected_version=$2
+
+  for _ in $(seq 1 60); do
+    if [[ -f "$file_path" ]]; then
+      local value
+      value=$(grep -m1 '"last_applied_config_version"' "$file_path" | sed -E 's/.*: *([0-9]+).*/\1/' || true)
+      if [[ "$value" == "$expected_version" ]]; then
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 wait_for_ping() {
   local ns_name=$1
   local target_ip=$2
@@ -301,8 +322,13 @@ log "清理旧实验资源"
 ip netns del "$NS_A" >/dev/null 2>&1 || true
 ip netns del "$NS_B" >/dev/null 2>&1 || true
 ip netns del "$NS_WAN" >/dev/null 2>&1 || true
+ip link del "$VETH_A_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_B_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_B_WAN_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_WAN_HOST" >/dev/null 2>&1 || true
 ip link del "$BRIDGE_NAME" >/dev/null 2>&1 || true
 ip link del "$WAN_BRIDGE_NAME" >/dev/null 2>&1 || true
+ip link del "$RELAY_INTERFACE" >/dev/null 2>&1 || true
 rm -rf "$LAB_DIR"
 mkdir -p "$LAB_DIR" "$ROOT_DIR/bin"
 
@@ -370,8 +396,16 @@ NODE_A_IP=$(wait_for_file_value "$LAB_DIR/node-a-state.json" virtual_ip) || {
 }
 
 log "等待 overlay 建立: node-a=${NODE_A_IP}, node-b=${NODE_B_IP}"
-wait_for_ping "$NS_A" "$NODE_B_IP" || {
-  log "node-a 无法 ping 通 node-b"
+wait_for_config_version "$LAB_DIR/node-b-state.json" 4 || {
+  log "node-b 未在预期时间内应用配置 version=4"
+  exit 1
+}
+wait_for_config_version "$LAB_DIR/node-a-state.json" 4 || {
+  log "node-a 未在预期时间内应用配置 version=4"
+  exit 1
+}
+wait_for_ping "$NS_A" "10.10.0.1" || {
+  log "node-a 无法 ping 通 relay 覆盖网地址"
   exit 1
 }
 

@@ -379,7 +379,14 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 }
 
 func (s *Store) RelayPeers() ([]RelayPeer, error) {
-	return s.relayPeersForActiveExitNodes(nil)
+	plans, err := s.ExitRelayPlans()
+	if err != nil {
+		return nil, err
+	}
+	if len(plans) != 1 {
+		return s.relayPeersForActiveExitNodes(nil)
+	}
+	return s.relayPeersForActiveExitNodes(map[string]struct{}{plans[0].ExitNodeID: {}})
 }
 
 func (s *Store) RelayBasePeers() ([]RelayPeer, error) {

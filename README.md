@@ -63,7 +63,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
 18. 旧的单 relay 冲突回落与冲突注入验证脚本仍保留，用于保护和回归验证历史数据面；但默认实现路径已经开始从“单 relay 冲突兜底”迁移到“overlay relay + per-exit relay instance”的模型。
-19. 控制面内部已经补上按 exit 节点聚合活动客户端集合的查询基础，并已把 server 侧 relay 的内部职责初步拆成 `OverlayRelayManager` 与 `ExitRelayPool` 两层兼容骨架；`ExitRelayPool` 现在已经会维护按 exit 节点分组的实例状态表，为实例预分配接口名、监听端口和私钥路径等运行时元数据，并通过统一的 `PrepareRuntime` / `CloseRuntime` 生命周期确保实例密钥材料可用。当前阶段，server 已可以同时 bring-up 多个活动 exit 实例，并在 `CurrentConfig` 中按客户端真实返回 `selected_exit_attachment`、按出口节点真实返回带客户端 `/32` 集合的 `hosted_exit_attachments`；agent 也已开始同时消费这两类 attachment peer，并在 selected attachment 存在时剥离 overlay peer 上的默认前缀所有权，使系统默认路由仍指向隧道接口时，默认流量开始实际命中对应 attachment。当前尚未补的是“多客户端分别选择不同 exit 节点”的端到端实验脚本与系统级回归验证。
+19. 控制面内部已经补上按 exit 节点聚合活动客户端集合的查询基础，并已把 server 侧 relay 的内部职责初步拆成 `OverlayRelayManager` 与 `ExitRelayPool` 两层兼容骨架；`ExitRelayPool` 现在已经会维护按 exit 节点分组的实例状态表，为实例预分配接口名、监听端口和私钥路径等运行时元数据，并通过统一的 `PrepareRuntime` / `CloseRuntime` 生命周期确保实例密钥材料可用。当前阶段，server 端的多实例 attachment 模型仍处于实验中：单实例真实出网已回退到旧的单-relay 数据面并重新验证通过，而多实例并发所需的“attachment 入站后由服务端继续转发到 exit 节点”的链路尚未打通；`selected_exit_attachment` / `hosted_exit_attachments` 字段与 agent 侧消费逻辑已经具备实验基础，但当前还不能视为已完成的数据面能力。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
@@ -287,7 +287,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 
 1. `overlay_wireguard` 表示基础覆盖网接入配置，后续会成为主字段。
 2. 旧的 `wireguard` 和 `wireguard_peers` 仍保留，用于兼容当前 agent 和单 relay 数据面。
-3. `selected_exit_attachment` 已开始由服务端按真实实例状态返回，agent 也会把它追加为本地 WireGuard peer；当 attachment 存在时，agent 会剥离 overlay peer 上的默认前缀所有权，让现有的系统默认路由继续指向隧道接口时，默认流量开始实际切到 attachment。`hosted_exit_attachments` 现在也会按出口节点返回带客户端 `/32` 的 attachment 集合，agent 会把它们追加为出口节点本地 peer，用于把对应客户端流量回送到各自的 exit relay instance；当前仍缺少多-exit 并发场景的端到端验证。
+3. `selected_exit_attachment` 与 `hosted_exit_attachments` 的结构和 agent 侧消费逻辑已经接入，用于继续推进多实例 relay 实验；但当前稳定路径仍以单实例旧数据面为准：当只存在单个活动 exit 节点时，服务端会继续沿用已验证通过的单-relay 默认前缀模型，以确保单出口真实出网稳定。多实例 attachment 数据面的服务端转发链路仍需单独实现和验证。
 
 如果当前节点角色是 `exit`，agent 还会继续尝试：
 
