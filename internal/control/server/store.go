@@ -284,6 +284,7 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			model.RouteSpec{CIDR: "0.0.0.0/0", Via: "relay"},
 		)
 	}
+	wgPeers := s.buildConfigWireGuardPeers(routes)
 
 	return &model.ConfigResponse{
 		Version: version,
@@ -294,11 +295,34 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			VirtualIP: s.cfg.RelayVirtualIP,
 		},
 		Peers:              peers,
+		WireGuardPeers:     wgPeers,
 		ExitNodes:          exitNodes,
 		SelectedExitNodeID: selectedExit,
 		Routes:             routes,
 		DNSMode:            "local",
 	}, true, nil
+}
+
+func (s *Store) buildConfigWireGuardPeers(routes []model.RouteSpec) []model.WireGuardPeerConfig {
+	if s.cfg.RelayPublicKey == "" {
+		return nil
+	}
+	allowedIPs := make([]string, 0, len(routes))
+	for _, route := range routes {
+		if route.Via != "relay" {
+			continue
+		}
+		allowedIPs = append(allowedIPs, route.CIDR)
+	}
+	if len(allowedIPs) == 0 {
+		allowedIPs = append(allowedIPs, s.cfg.NetworkCIDR)
+	}
+	return []model.WireGuardPeerConfig{{
+		PublicKey:           s.cfg.RelayPublicKey,
+		Endpoint:            s.cfg.RelayEndpoint,
+		AllowedIPs:          allowedIPs,
+		PersistentKeepalive: 25,
+	}}
 }
 
 func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (*model.ExitNodeSelectionResponse, error) {

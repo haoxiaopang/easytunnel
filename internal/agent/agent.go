@@ -221,18 +221,17 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		return nil
 	}
 
-	peer := wg.PeerConfig{
-		PublicKey:           cfgResp.Relay.PublicKey,
-		Endpoint:            cfgResp.Relay.Endpoint,
-		AllowedIPs:          collectAllowedIPs(cfgResp.Routes),
-		PersistentKeepalive: 25,
+	peers := wireGuardPeersFromConfig(cfgResp)
+	if len(peers) == 0 {
+		log.Printf("wireguard peer config is empty, skip dataplane apply and stay in control-plane-only mode")
+		return nil
 	}
 
 	if r.wgDevice == nil {
 		device, err := wg.New(wg.Config{
 			InterfaceName: defaultInterfaceName,
 			PrivateKey:    privateKey,
-			Peers:         []wg.PeerConfig{peer},
+			Peers:         peers,
 		})
 		if err != nil {
 			return err
@@ -242,7 +241,7 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		if err := r.wgDevice.ApplyConfig(wg.Config{
 			InterfaceName: defaultInterfaceName,
 			PrivateKey:    privateKey,
-			Peers:         []wg.PeerConfig{peer},
+			Peers:         peers,
 		}); err != nil {
 			return err
 		}
@@ -336,8 +335,9 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 func (r *Runner) teardownExitServices(ctx context.Context) error {
 	var firstErr error
 	if r.natConfig != nil {
-		if err := r.network.RemoveNAT(ctx, *r.natConfig); err != nil && firstErr == nil {
-			firstErr = err
+		removeErr := r.network.RemoveNAT(ctx, *r.natConfig)
+		if removeErr != nil {
+			firstErr = removeErr
 		}
 		r.natConfig = nil
 	}
@@ -385,4 +385,34 @@ func collectAllowedIPs(routes []model.RouteSpec) []string {
 		allowed = append(allowed, "10.10.0.0/24")
 	}
 	return allowed
+}
+
+func wireGuardPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
+	if cfgResp == nil {
+		return nil
+	}
+	if len(cfgResp.WireGuardPeers) > 0 {
+		peers := make([]wg.PeerConfig, 0, len(cfgResp.WireGuardPeers))
+		for _, peer := range cfgResp.WireGuardPeers {
+			if strings.TrimSpace(peer.PublicKey) == "" {
+				continue
+			}
+			peers = append(peers, wg.PeerConfig{
+				PublicKey:           peer.PublicKey,
+				Endpoint:            peer.Endpoint,
+				AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
+				PersistentKeepalive: peer.PersistentKeepalive,
+			})
+		}
+		return peers
+	}
+	if strings.TrimSpace(cfgResp.Relay.PublicKey) == "" {
+		return nil
+	}
+	return []wg.PeerConfig{{
+		PublicKey:           cfgResp.Relay.PublicKey,
+		Endpoint:            cfgResp.Relay.Endpoint,
+		AllowedIPs:          collectAllowedIPs(cfgResp.Routes),
+		PersistentKeepalive: 25,
+	}}
 }

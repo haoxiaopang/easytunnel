@@ -26,26 +26,26 @@ const (
 )
 
 type Node struct {
-	ID                string     `json:"id"`
-	Name              string     `json:"name"`
-	Platform          Platform   `json:"platform"`
-	Role              NodeRole   `json:"role"`
-	WireGuardPublicKey string    `json:"wireguard_public_key"`
-	VirtualIP         string     `json:"virtual_ip"`
-	Status            NodeStatus `json:"status"`
-	CreatedAt         time.Time  `json:"created_at"`
-	LastHeartbeatAt   time.Time  `json:"last_heartbeat_at"`
-	LastConfigVersion int64      `json:"last_config_version"`
-	AdvertiseExitNode bool       `json:"advertise_exit_node"`
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	Platform           Platform   `json:"platform"`
+	Role               NodeRole   `json:"role"`
+	WireGuardPublicKey string     `json:"wireguard_public_key"`
+	VirtualIP          string     `json:"virtual_ip"`
+	Status             NodeStatus `json:"status"`
+	CreatedAt          time.Time  `json:"created_at"`
+	LastHeartbeatAt    time.Time  `json:"last_heartbeat_at"`
+	LastConfigVersion  int64      `json:"last_config_version"`
+	AdvertiseExitNode  bool       `json:"advertise_exit_node"`
 }
 
 type RegisterRequest struct {
-	BootstrapToken    string   `json:"bootstrap_token"`
-	NodeName          string   `json:"node_name"`
-	Platform          Platform `json:"platform"`
-	Role              NodeRole `json:"role"`
-	WireGuardPublicKey string  `json:"wireguard_public_key"`
-	AdvertiseExitNode bool     `json:"advertise_exit_node"`
+	BootstrapToken     string   `json:"bootstrap_token"`
+	NodeName           string   `json:"node_name"`
+	Platform           Platform `json:"platform"`
+	Role               NodeRole `json:"role"`
+	WireGuardPublicKey string   `json:"wireguard_public_key"`
+	AdvertiseExitNode  bool     `json:"advertise_exit_node"`
 }
 
 type RegisterResponse struct {
@@ -59,19 +59,19 @@ type RegisterResponse struct {
 }
 
 type HeartbeatRequest struct {
-	Status              string `json:"status"`
-	LastConfigVersion   int64  `json:"last_config_version"`
-	TunnelReady         bool   `json:"tunnel_ready"`
-	UsingExitNode       bool   `json:"using_exit_node"`
-	SelectedExitNodeID  string `json:"selected_exit_node_id,omitempty"`
+	Status             string `json:"status"`
+	LastConfigVersion  int64  `json:"last_config_version"`
+	TunnelReady        bool   `json:"tunnel_ready"`
+	UsingExitNode      bool   `json:"using_exit_node"`
+	SelectedExitNodeID string `json:"selected_exit_node_id,omitempty"`
 }
 
 type HeartbeatResponse struct {
-	Ack                bool  `json:"ack"`
-	ServerUnixSeconds  int64 `json:"server_unix_seconds"`
+	Ack                 bool  `json:"ack"`
+	ServerUnixSeconds   int64 `json:"server_unix_seconds"`
 	NextHeartbeatMillis int64 `json:"next_heartbeat_millis"`
-	ConfigVersion      int64 `json:"config_version"`
-	ConfigChanged      bool  `json:"config_changed"`
+	ConfigVersion       int64 `json:"config_version"`
+	ConfigChanged       bool  `json:"config_changed"`
 }
 
 type RelayInfo struct {
@@ -89,6 +89,13 @@ type PeerInfo struct {
 	AdvertiseExitNode bool     `json:"advertise_exit_node"`
 }
 
+type WireGuardPeerConfig struct {
+	PublicKey           string   `json:"public_key"`
+	Endpoint            string   `json:"endpoint,omitempty"`
+	AllowedIPs          []string `json:"allowed_ips"`
+	PersistentKeepalive int      `json:"persistent_keepalive,omitempty"`
+}
+
 type RouteSpec struct {
 	CIDR      string `json:"cidr"`
 	Via       string `json:"via"`
@@ -96,15 +103,16 @@ type RouteSpec struct {
 }
 
 type ConfigResponse struct {
-	Version            int64      `json:"version"`
-	Self               Node       `json:"self"`
-	Relay              RelayInfo  `json:"relay"`
-	Peers              []PeerInfo `json:"peers"`
-	ExitNodes          []PeerInfo `json:"exit_nodes"`
-	SelectedExitNodeID string     `json:"selected_exit_node_id,omitempty"`
-	Routes             []RouteSpec `json:"routes"`
-	DNSMode            string     `json:"dns_mode"`
-	DNSServers         []string   `json:"dns_servers,omitempty"`
+	Version            int64                 `json:"version"`
+	Self               Node                  `json:"self"`
+	Relay              RelayInfo             `json:"relay"`
+	Peers              []PeerInfo            `json:"peers"`
+	WireGuardPeers     []WireGuardPeerConfig `json:"wireguard_peers,omitempty"`
+	ExitNodes          []PeerInfo            `json:"exit_nodes"`
+	SelectedExitNodeID string                `json:"selected_exit_node_id,omitempty"`
+	Routes             []RouteSpec           `json:"routes"`
+	DNSMode            string                `json:"dns_mode"`
+	DNSServers         []string              `json:"dns_servers,omitempty"`
 }
 
 type ExitNodeSelectionRequest struct {
