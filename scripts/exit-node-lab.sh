@@ -414,9 +414,10 @@ wait_for_command_match "$NS_B" "iptables -S FORWARD" "^-A FORWARD -d 10\\.10\\.0
   exit 1
 }
 
-log "验证 node-b 已写入 MASQUERADE 规则"
-wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" '10\.10\.0\.0/24.*MASQUERADE' || {
-  log "node-b 未检测到覆盖网 MASQUERADE 规则"
+log "验证 node-b 已写入 NAT 规则"
+wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" "^-A POSTROUTING -s 10\\.10\\.0\\.0/24 -o ${VETH_B_WAN_NS} -j SNAT --to-source ${NODE_B_WAN_IP}$|^-A POSTROUTING -s 10\\.10\\.0\\.0/24 -o ${VETH_B_WAN_NS} -j MASQUERADE$" || {
+  ip netns exec "$NS_B" iptables -t nat -S POSTROUTING || true
+  log "node-b 未检测到覆盖网 NAT 规则"
   exit 1
 }
 

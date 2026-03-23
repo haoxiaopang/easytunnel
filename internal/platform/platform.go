@@ -28,8 +28,9 @@ type Route struct {
 }
 
 type RouteInfo struct {
-	Interface string
-	Gateway   net.IP
+	Interface       string
+	Gateway         net.IP
+	PreferredSource net.IP
 }
 
 type DNSConfig struct {
@@ -39,9 +40,18 @@ type DNSConfig struct {
 
 type NATConfig struct {
 	Enabled    bool
+	Mode       NATMode
 	Outbound   string
 	SourceCIDR *net.IPNet
+	ToSource   net.IP
 }
+
+type NATMode string
+
+const (
+	NATModeMasquerade NATMode = "masquerade"
+	NATModeSNAT       NATMode = "snat"
+)
 
 type ForwardRuleConfig struct {
 	Enabled    bool

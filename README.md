@@ -59,15 +59,15 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
-15. Linux `exit` 节点已具备最小 forwarding 与 iptables `MASQUERADE` 工作流。
-16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 删除前检查。
+15. Linux `exit` 节点已具备最小 forwarding 与受控 NAT 工作流；在可确定出口源地址时使用 iptables `SNAT`，否则回退到 `MASQUERADE`。
+16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
 1. Linux 数据面目前只完成最小骨架，虽然已经补了一层最小回滚与幂等保护，但仍未覆盖完整重配置、持久化恢复和崩溃后清理。
-2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、`MASQUERADE` 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 NAT 治理和更完整的公网联调仍未完成。
-3. 虽然 server 已具备最小 relay 配置能力，但还缺少更稳健的清理逻辑和出口路径的端到端验证。
+2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 shutdown 全链路回滚和持久化恢复仍未完成。
+3. 虽然 server 已具备最小 relay 配置能力，但还缺少更稳健的清理逻辑和多出口并发能力。
 4. Windows 的 Wintun 接入仍未实现。
 5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
@@ -285,7 +285,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 
 1. 探测宿主机到公网的出接口
 2. 开启 IPv4 forwarding
-3. 对覆盖网网段应用 iptables `MASQUERADE`
+3. 对覆盖网网段按出口源地址情况应用 iptables `SNAT` 或 `MASQUERADE`
 
 与此同时，server 现在也会尝试：
 
@@ -294,7 +294,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 3. 根据已注册节点生成 peer `/32` allowed IP 配置
 4. 开启 IPv4 forwarding
 
-注意：这仍然不代表当前已经完成真实组网。现在缺的是端到端联调、更稳健的默认路由回滚与异常恢复、NAT 工作流完善，以及 Windows 数据面。
+注意：这仍然不代表当前已经完成真实组网。现在缺的是 nftables 兼容、shutdown 全链路回滚、持久化恢复，以及 Windows 数据面。
 
 ## 当前已知限制
 
@@ -303,7 +303,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 1. 控制面当前使用 HTTP，尚未接入 TLS。
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前已经具备最小默认路由切换与 relay 保底路由基础，但还没有完成更稳健的回滚与恢复。
-4. 当前 Linux exit 节点只实现了最小 forwarding 和 `MASQUERADE`，尚未覆盖更细的 FORWARD 规则治理与异常恢复。
+4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，但 nftables 兼容、shutdown 全链路回滚和持久化恢复仍未完成。
 5. 当前 relay 虽然已经会在启动和重同步时清理自己管理的 exit 策略路由，但因为仍是“单 relay WireGuard 设备 + peer AllowedIPs 分流”的最小模型，所以同一时间只支持一个被激活的 exit 节点；如果不同客户端同时选择不同 exit 节点，控制面会明确拒绝。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
@@ -322,7 +322,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 5. 验证 node-a 的公网默认路由已切到 `easytunnel0`
 6. 验证 node-a 到 relay 公网地址仍保留物理保底路由
 7. 在独立的“公网模拟” namespace 中启动 HTTP 回显服务
-8. 验证 node-b 已开启 IPv4 forwarding 并写入 `MASQUERADE` 规则
+8. 验证 node-b 已开启 IPv4 forwarding 并写入 NAT 规则
 9. 让 node-a 通过 tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址已经变成 node-b 的公网侧地址
 
 运行方式：
@@ -383,7 +383,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 实现 Linux 网络管理器最小骨架，支持接口地址设置、基础路由安装和最小 NAT 能力
 - [x] 实现基础 route manager，将控制面返回的路由应用到 Linux 平台
 - [x] 将 `preferred_exit_node` 接入 agent 行为，可自动同步出口节点选择
-- [x] 为 Linux `exit` 节点接入最小 forwarding 与 iptables `MASQUERADE` 工作流
+- [x] 为 Linux `exit` 节点接入最小 forwarding 与受控 NAT 工作流
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
 - [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
@@ -398,7 +398,7 @@ Windows 普通客户端接入，完成 Wintun、路由安装、覆盖网互通�
 - [x] 完善 route manager，对路由安装、回滚、持久化恢复和变更顺序做统一管理
 - [x] 完善 Linux 出口节点默认路由切换时的回滚与异常恢复，确保到 VPS 公网 IP 的直连始终可恢复
 - [x] 完善 Linux 出口节点 forwarding 规则治理与回滚
-- [ ] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
+- [x] 完善 Linux 出口节点 SNAT 和 MASQUERADE 规则的异常恢复与幂等控制
 - [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
 - [ ] 继续完善服务端 WireGuard 中继面的异常恢复、清理回滚和多出口并发能力
 - [ ] 在 agent 中实现 shutdown 清理流程，包括 DNS、路由、NAT、TUN 的反向回滚

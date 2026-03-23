@@ -338,7 +338,7 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		return err
 	}
 	r.forwardRuleConfig = forwardCfg
-	natCfg := &platform.NATConfig{Enabled: true, Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
+	natCfg := buildExitNATConfig(routeInfo, overlayCIDR)
 	if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
 		return err
 	}
@@ -395,10 +395,14 @@ func cloneNATConfig(cfg *platform.NATConfig) *platform.NATConfig {
 		return nil
 	}
 	cloned := &platform.NATConfig{Enabled: cfg.Enabled, Outbound: cfg.Outbound}
+	cloned.Mode = cfg.Mode
 	if cfg.SourceCIDR != nil {
 		cidrCopy := *cfg.SourceCIDR
 		cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
 		cloned.SourceCIDR = &cidrCopy
+	}
+	if cfg.ToSource != nil {
+		cloned.ToSource = append(net.IP(nil), cfg.ToSource...)
 	}
 	return cloned
 }
@@ -471,13 +475,19 @@ func sameNATConfig(left, right *platform.NATConfig) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	if left.Enabled != right.Enabled || left.Outbound != right.Outbound {
+	if left.Enabled != right.Enabled || left.Mode != right.Mode || left.Outbound != right.Outbound {
 		return false
 	}
 	if left.SourceCIDR == nil || right.SourceCIDR == nil {
 		return left.SourceCIDR == right.SourceCIDR
 	}
-	return left.SourceCIDR.String() == right.SourceCIDR.String()
+	if left.SourceCIDR.String() != right.SourceCIDR.String() {
+		return false
+	}
+	if left.ToSource == nil || right.ToSource == nil {
+		return left.ToSource == nil && right.ToSource == nil
+	}
+	return left.ToSource.String() == right.ToSource.String()
 }
 
 func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
@@ -499,6 +509,19 @@ func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
 
 func defaultEgressProbeIP() net.IP {
 	return net.ParseIP("8.8.8.8")
+}
+
+func buildExitNATConfig(routeInfo *platform.RouteInfo, overlayCIDR *net.IPNet) *platform.NATConfig {
+	config := &platform.NATConfig{Enabled: true, Mode: platform.NATModeMasquerade, SourceCIDR: overlayCIDR}
+	if routeInfo == nil {
+		return config
+	}
+	config.Outbound = routeInfo.Interface
+	if routeInfo.PreferredSource != nil {
+		config.Mode = platform.NATModeSNAT
+		config.ToSource = append(net.IP(nil), routeInfo.PreferredSource...)
+	}
+	return config
 }
 
 func tunnelInterfaceName(cfgResp *model.ConfigResponse) string {

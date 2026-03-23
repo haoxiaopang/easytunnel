@@ -101,14 +101,37 @@ func (m *linuxManager) LookupRoute(_ context.Context, destination net.IP) (*Rout
 	}
 	selected := routes[0]
 	info := &RouteInfo{Gateway: selected.Gw}
+	if selected.Src != nil {
+		info.PreferredSource = append(net.IP(nil), selected.Src...)
+	}
 	if selected.LinkIndex > 0 {
 		link, err := netlink.LinkByIndex(selected.LinkIndex)
 		if err != nil {
 			return nil, fmt.Errorf("lookup link by index %d: %w", selected.LinkIndex, err)
 		}
 		info.Interface = link.Attrs().Name
+		if info.PreferredSource == nil {
+			info.PreferredSource, err = firstIPv4Addr(link)
+			if err != nil {
+				return nil, fmt.Errorf("lookup preferred source on %q: %w", info.Interface, err)
+			}
+		}
 	}
 	return info, nil
+}
+
+func firstIPv4Addr(link netlink.Link) (net.IP, error) {
+	addrs, err := netlink.AddrList(link, netlink.FAMILY_V4)
+	if err != nil {
+		return nil, err
+	}
+	for _, addr := range addrs {
+		if addr.IP == nil || addr.IP.IsLoopback() {
+			continue
+		}
+		return append(net.IP(nil), addr.IP...), nil
+	}
+	return nil, nil
 }
 
 func isLinkNotFound(err error) bool {
@@ -177,7 +200,14 @@ func (m *linuxManager) ApplyNAT(_ context.Context, cfg NATConfig) error {
 	if !cfg.Enabled || cfg.Outbound == "" || cfg.SourceCIDR == nil {
 		return nil
 	}
-	if err := ensureIPTablesRule("nat", "POSTROUTING", []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE"}); err != nil {
+	desiredRule, err := natRuleSpec(cfg)
+	if err != nil {
+		return err
+	}
+	if err := removeConflictingNATRules(cfg, desiredRule); err != nil {
+		return err
+	}
+	if err := ensureIPTablesRule("nat", "POSTROUTING", desiredRule); err != nil {
 		return fmt.Errorf("apply nat rule: %w", err)
 	}
 	return nil
@@ -187,10 +217,116 @@ func (m *linuxManager) RemoveNAT(_ context.Context, cfg NATConfig) error {
 	if cfg.Outbound == "" || cfg.SourceCIDR == nil {
 		return nil
 	}
-	if err := deleteIPTablesRule("nat", "POSTROUTING", []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE"}); err != nil {
+	if err := removeManagedNATRules(cfg); err != nil {
 		return fmt.Errorf("remove nat rule: %w", err)
 	}
 	return nil
+}
+
+func natRuleSpec(cfg NATConfig) ([]string, error) {
+	base := []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound}
+	switch cfg.Mode {
+	case "", NATModeMasquerade:
+		return append(base, "-j", "MASQUERADE"), nil
+	case NATModeSNAT:
+		if cfg.ToSource == nil {
+			return nil, fmt.Errorf("nat mode snat requires to-source address")
+		}
+		return append(base, "-j", "SNAT", "--to-source", cfg.ToSource.String()), nil
+	default:
+		return nil, fmt.Errorf("unsupported nat mode %q", cfg.Mode)
+	}
+}
+
+func removeConflictingNATRules(cfg NATConfig, desiredRule []string) error {
+	rules, err := managedNATDeleteSpecs(cfg)
+	if err != nil {
+		return err
+	}
+	for _, deleteSpec := range rules {
+		if equalStringSlices(deleteSpec, desiredRule) {
+			continue
+		}
+		if err := deleteIPTablesRule("nat", "POSTROUTING", deleteSpec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeManagedNATRules(cfg NATConfig) error {
+	rules, err := managedNATDeleteSpecs(cfg)
+	if err != nil {
+		return err
+	}
+	for _, deleteSpec := range rules {
+		if err := deleteIPTablesRule("nat", "POSTROUTING", deleteSpec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func managedNATDeleteSpecs(cfg NATConfig) ([][]string, error) {
+	output, err := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("list nat rules: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	var rules [][]string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "-A POSTROUTING ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if matchesManagedNATRule(fields, cfg) {
+			deleteSpec := append([]string(nil), fields[2:]...)
+			rules = append(rules, deleteSpec)
+		}
+	}
+	return rules, nil
+}
+
+func matchesManagedNATRule(fields []string, cfg NATConfig) bool {
+	if len(fields) < 3 || fields[0] != "-A" || fields[1] != "POSTROUTING" {
+		return false
+	}
+	hasSource := false
+	hasOutbound := false
+	hasTarget := false
+	for index := 2; index < len(fields); index++ {
+		switch fields[index] {
+		case "-s":
+			if index+1 < len(fields) && fields[index+1] == cfg.SourceCIDR.String() {
+				hasSource = true
+			}
+			index++
+		case "-o":
+			if index+1 < len(fields) && fields[index+1] == cfg.Outbound {
+				hasOutbound = true
+			}
+			index++
+		case "-j":
+			if index+1 < len(fields) && (fields[index+1] == "MASQUERADE" || fields[index+1] == "SNAT") {
+				hasTarget = true
+			}
+			index++
+		}
+	}
+	return hasSource && hasOutbound && hasTarget
+}
+
+func equalStringSlices(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureIPTablesRule(table, chain string, ruleSpec []string) error {
