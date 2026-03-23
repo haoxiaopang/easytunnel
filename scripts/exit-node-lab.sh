@@ -239,7 +239,7 @@ wait_for_command_match() {
   local pattern=$3
 
   for _ in $(seq 1 40); do
-    if ip netns exec "$ns_name" bash -lc "$command_text" | grep -Eq "$pattern"; then
+    if ip netns exec "$ns_name" bash -lc "$command_text" | grep -Eq -- "$pattern"; then
       return 0
     fi
     sleep 1
@@ -399,6 +399,18 @@ wait_for_command_match "$NS_A" "ip route get ${HOST_IP}" "dev ${VETH_A_NS}|via $
 log "验证 node-b 已开启 IPv4 forwarding"
 wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" '^1$' || {
   log "node-b 未开启 ip_forward"
+  exit 1
+}
+
+log "验证 node-b 已写入 FORWARD 放行规则"
+wait_for_command_match "$NS_B" "iptables -S FORWARD" "^-A FORWARD -s 10\\.10\\.0\\.0/24 -i easytunnel0 -o ${VETH_B_WAN_NS} -j ACCEPT$" || {
+  ip netns exec "$NS_B" iptables -S FORWARD || true
+  log "node-b 未检测到出口方向 FORWARD 规则"
+  exit 1
+}
+wait_for_command_match "$NS_B" "iptables -S FORWARD" "^-A FORWARD -d 10\\.10\\.0\\.0/24 -i ${VETH_B_WAN_NS} -o easytunnel0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT$" || {
+  ip netns exec "$NS_B" iptables -S FORWARD || true
+  log "node-b 未检测到回流方向 FORWARD 规则"
   exit 1
 }
 

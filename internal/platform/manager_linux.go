@@ -146,17 +146,39 @@ func (m *linuxManager) DisableForwarding(context.Context) error {
 	return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("0\n"), 0o644)
 }
 
+func (m *linuxManager) ApplyForwardRules(_ context.Context, cfg ForwardRuleConfig) error {
+	if !cfg.Enabled || cfg.Inbound == "" || cfg.Outbound == "" || cfg.SourceCIDR == nil {
+		return nil
+	}
+	if err := ensureIPTablesRule("filter", "FORWARD", []string{"-i", cfg.Inbound, "-o", cfg.Outbound, "-s", cfg.SourceCIDR.String(), "-j", "ACCEPT"}); err != nil {
+		return fmt.Errorf("apply forward rule: %w", err)
+	}
+	if err := ensureIPTablesRule("filter", "FORWARD", []string{"-i", cfg.Outbound, "-o", cfg.Inbound, "-d", cfg.SourceCIDR.String(), "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}); err != nil {
+		return fmt.Errorf("apply reverse forward rule: %w", err)
+	}
+	return nil
+}
+
+func (m *linuxManager) RemoveForwardRules(_ context.Context, cfg ForwardRuleConfig) error {
+	if cfg.Inbound == "" || cfg.Outbound == "" || cfg.SourceCIDR == nil {
+		return nil
+	}
+	var firstErr error
+	if err := deleteIPTablesRule("filter", "FORWARD", []string{"-i", cfg.Outbound, "-o", cfg.Inbound, "-d", cfg.SourceCIDR.String(), "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}); err != nil {
+		firstErr = fmt.Errorf("remove reverse forward rule: %w", err)
+	}
+	if err := deleteIPTablesRule("filter", "FORWARD", []string{"-i", cfg.Inbound, "-o", cfg.Outbound, "-s", cfg.SourceCIDR.String(), "-j", "ACCEPT"}); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("remove forward rule: %w", err)
+	}
+	return firstErr
+}
+
 func (m *linuxManager) ApplyNAT(_ context.Context, cfg NATConfig) error {
 	if !cfg.Enabled || cfg.Outbound == "" || cfg.SourceCIDR == nil {
 		return nil
 	}
-	cmd := exec.Command("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
-	if err := cmd.Run(); err == nil {
-		return nil
-	}
-	cmd = exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("apply nat rule: %w: %s", err, strings.TrimSpace(string(output)))
+	if err := ensureIPTablesRule("nat", "POSTROUTING", []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE"}); err != nil {
+		return fmt.Errorf("apply nat rule: %w", err)
 	}
 	return nil
 }
@@ -165,17 +187,41 @@ func (m *linuxManager) RemoveNAT(_ context.Context, cfg NATConfig) error {
 	if cfg.Outbound == "" || cfg.SourceCIDR == nil {
 		return nil
 	}
-	checkCmd := exec.Command("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
-	if err := checkCmd.Run(); err != nil {
+	if err := deleteIPTablesRule("nat", "POSTROUTING", []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE"}); err != nil {
+		return fmt.Errorf("remove nat rule: %w", err)
+	}
+	return nil
+}
+
+func ensureIPTablesRule(table, chain string, ruleSpec []string) error {
+	checkArgs := []string{"-t", table, "-C", chain}
+	checkArgs = append(checkArgs, ruleSpec...)
+	if err := exec.Command("iptables", checkArgs...).Run(); err == nil {
 		return nil
 	}
-	cmd := exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound, "-j", "MASQUERADE")
-	if output, err := cmd.CombinedOutput(); err != nil {
+	addArgs := []string{"-t", table, "-A", chain}
+	addArgs = append(addArgs, ruleSpec...)
+	if output, err := exec.Command("iptables", addArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func deleteIPTablesRule(table, chain string, ruleSpec []string) error {
+	checkArgs := []string{"-t", table, "-C", chain}
+	checkArgs = append(checkArgs, ruleSpec...)
+	if err := exec.Command("iptables", checkArgs...).Run(); err != nil {
+		return nil
+	}
+	deleteArgs := []string{"-t", table, "-D", chain}
+	deleteArgs = append(deleteArgs, ruleSpec...)
+	if output, err := exec.Command("iptables", deleteArgs...).CombinedOutput(); err != nil {
 		trimmed := strings.TrimSpace(string(output))
-		if trimmed == "" || strings.Contains(strings.ToLower(trimmed), "no chain") || strings.Contains(strings.ToLower(trimmed), "bad rule") {
+		lowered := strings.ToLower(trimmed)
+		if trimmed == "" || strings.Contains(lowered, "no chain") || strings.Contains(lowered, "bad rule") {
 			return nil
 		}
-		return fmt.Errorf("remove nat rule: %w: %s", err, trimmed)
+		return fmt.Errorf("%w: %s", err, trimmed)
 	}
 	return nil
 }

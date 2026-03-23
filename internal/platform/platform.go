@@ -43,6 +43,13 @@ type NATConfig struct {
 	SourceCIDR *net.IPNet
 }
 
+type ForwardRuleConfig struct {
+	Enabled    bool
+	Inbound    string
+	Outbound   string
+	SourceCIDR *net.IPNet
+}
+
 type NetworkManager interface {
 	Initialize(context.Context) error
 	CreateTUN(context.Context, TUNConfig) error
@@ -55,6 +62,8 @@ type NetworkManager interface {
 	ForwardingEnabled(context.Context) (bool, error)
 	EnableForwarding(context.Context) error
 	DisableForwarding(context.Context) error
+	ApplyForwardRules(context.Context, ForwardRuleConfig) error
+	RemoveForwardRules(context.Context, ForwardRuleConfig) error
 	ApplyNAT(context.Context, NATConfig) error
 	RemoveNAT(context.Context, NATConfig) error
 	Close() error
@@ -77,8 +86,12 @@ func (StubManager) RestoreDNS(context.Context) error          { return nil }
 func (StubManager) ForwardingEnabled(context.Context) (bool, error) {
 	return false, fmt.Errorf("not implemented")
 }
-func (StubManager) EnableForwarding(context.Context) error     { return fmt.Errorf("not implemented") }
-func (StubManager) DisableForwarding(context.Context) error    { return nil }
-func (StubManager) ApplyNAT(context.Context, NATConfig) error  { return fmt.Errorf("not implemented") }
-func (StubManager) RemoveNAT(context.Context, NATConfig) error { return nil }
-func (StubManager) Close() error                               { return nil }
+func (StubManager) EnableForwarding(context.Context) error             { return fmt.Errorf("not implemented") }
+func (StubManager) DisableForwarding(context.Context) error            { return nil }
+func (StubManager) ApplyForwardRules(context.Context, ForwardRuleConfig) error {
+	return fmt.Errorf("not implemented")
+}
+func (StubManager) RemoveForwardRules(context.Context, ForwardRuleConfig) error { return nil }
+func (StubManager) ApplyNAT(context.Context, NATConfig) error                    { return fmt.Errorf("not implemented") }
+func (StubManager) RemoveNAT(context.Context, NATConfig) error                   { return nil }
+func (StubManager) Close() error                                                 { return nil }

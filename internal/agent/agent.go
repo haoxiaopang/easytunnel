@@ -42,6 +42,7 @@ type Runner struct {
 	state             State
 	lastConf          *model.ConfigResponse
 	tunnelReady       bool
+	forwardRuleConfig *platform.ForwardRuleConfig
 	natConfig         *platform.NATConfig
 	forwardingManaged bool
 }
@@ -231,7 +232,7 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		return nil
 	}
 	previousRouteSnapshot := r.routes.Snapshot()
-	previousExitState := exitServiceSnapshot{natConfig: cloneNATConfig(r.natConfig), forwardingManaged: r.forwardingManaged}
+	previousExitState := exitServiceSnapshot{forwardRuleConfig: cloneForwardRuleConfig(r.forwardRuleConfig), natConfig: cloneNATConfig(r.natConfig), forwardingManaged: r.forwardingManaged}
 	wgCfg, ok := wireGuardConfigFromControl(privateKey, cfgResp)
 	if !ok {
 		log.Printf("wireguard peer config is empty, skip dataplane apply and stay in control-plane-only mode")
@@ -332,6 +333,11 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		}
 		r.forwardingManaged = true
 	}
+	forwardCfg := &platform.ForwardRuleConfig{Enabled: true, Inbound: tunnelInterfaceName(cfgResp), Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
+	if err := r.network.ApplyForwardRules(ctx, *forwardCfg); err != nil {
+		return err
+	}
+	r.forwardRuleConfig = forwardCfg
 	natCfg := &platform.NATConfig{Enabled: true, Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
 	if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
 		return err
@@ -349,6 +355,13 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 		}
 		r.natConfig = nil
 	}
+	if r.forwardRuleConfig != nil {
+		removeErr := r.network.RemoveForwardRules(ctx, *r.forwardRuleConfig)
+		if removeErr != nil && firstErr == nil {
+			firstErr = removeErr
+		}
+		r.forwardRuleConfig = nil
+	}
 	if r.forwardingManaged {
 		if err := r.network.DisableForwarding(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -359,8 +372,22 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 }
 
 type exitServiceSnapshot struct {
+	forwardRuleConfig *platform.ForwardRuleConfig
 	natConfig         *platform.NATConfig
 	forwardingManaged bool
+}
+
+func cloneForwardRuleConfig(cfg *platform.ForwardRuleConfig) *platform.ForwardRuleConfig {
+	if cfg == nil {
+		return nil
+	}
+	cloned := &platform.ForwardRuleConfig{Enabled: cfg.Enabled, Inbound: cfg.Inbound, Outbound: cfg.Outbound}
+	if cfg.SourceCIDR != nil {
+		cidrCopy := *cfg.SourceCIDR
+		cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
+		cloned.SourceCIDR = &cidrCopy
+	}
+	return cloned
 }
 
 func cloneNATConfig(cfg *platform.NATConfig) *platform.NATConfig {
@@ -389,9 +416,20 @@ func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot 
 
 func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceSnapshot) error {
 	var firstErr error
+	currentForwardRules := cloneForwardRuleConfig(r.forwardRuleConfig)
 	currentNAT := cloneNATConfig(r.natConfig)
 	if currentNAT != nil && !sameNATConfig(currentNAT, previous.natConfig) {
 		if err := r.network.RemoveNAT(ctx, *currentNAT); err != nil {
+			firstErr = err
+		}
+	}
+	if currentForwardRules != nil && !sameForwardRuleConfig(currentForwardRules, previous.forwardRuleConfig) {
+		if err := r.network.RemoveForwardRules(ctx, *currentForwardRules); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if previous.forwardRuleConfig != nil && !sameForwardRuleConfig(previous.forwardRuleConfig, currentForwardRules) {
+		if err := r.network.ApplyForwardRules(ctx, *previous.forwardRuleConfig); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -410,9 +448,23 @@ func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceS
 			firstErr = err
 		}
 	}
+	r.forwardRuleConfig = cloneForwardRuleConfig(previous.forwardRuleConfig)
 	r.natConfig = cloneNATConfig(previous.natConfig)
 	r.forwardingManaged = previous.forwardingManaged
 	return firstErr
+}
+
+func sameForwardRuleConfig(left, right *platform.ForwardRuleConfig) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left.Enabled != right.Enabled || left.Inbound != right.Inbound || left.Outbound != right.Outbound {
+		return false
+	}
+	if left.SourceCIDR == nil || right.SourceCIDR == nil {
+		return left.SourceCIDR == right.SourceCIDR
+	}
+	return left.SourceCIDR.String() == right.SourceCIDR.String()
 }
 
 func sameNATConfig(left, right *platform.NATConfig) bool {
@@ -447,6 +499,13 @@ func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
 
 func defaultEgressProbeIP() net.IP {
 	return net.ParseIP("8.8.8.8")
+}
+
+func tunnelInterfaceName(cfgResp *model.ConfigResponse) string {
+	if cfgResp != nil && cfgResp.WireGuard != nil && strings.TrimSpace(cfgResp.WireGuard.InterfaceName) != "" {
+		return strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
+	}
+	return defaultInterfaceName
 }
 
 func collectAllowedIPs(routes []model.RouteSpec) []string {
