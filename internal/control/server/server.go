@@ -209,6 +209,12 @@ func (s *Server) handleCurrentConfig(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	if s.relay != nil {
+		if err := s.relay.EnrichConfigSnapshot(nodeID, configSnapshot); err != nil {
+			writeError(w, statusCodeForControlError(err), err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, configSnapshot)
 }
 

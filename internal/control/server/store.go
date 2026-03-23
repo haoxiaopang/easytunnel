@@ -43,6 +43,21 @@ type RelayExitSelection struct {
 	ExitNodeID      string
 }
 
+type ExitRelayClient struct {
+	NodeID             string
+	NodeName           string
+	VirtualIP          string
+	WireGuardPublicKey string
+}
+
+type ExitRelayPlan struct {
+	ExitNodeID        string
+	ExitNodeName      string
+	ExitNodeVirtualIP string
+	ExitNodePublicKey string
+	AttachedClients   []ExitRelayClient
+}
+
 func OpenStore(cfg *config.ServerConfig) (*Store, error) {
 	db, err := sql.Open("sqlite", cfg.DatabasePath)
 	if err != nil {
@@ -284,10 +299,10 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			model.RouteSpec{CIDR: "0.0.0.0/0", Via: "relay"},
 		)
 	}
-	wgConfig := s.buildConfigWireGuardConfig(routes)
+	overlayWGConfig := s.buildConfigWireGuardConfig(routes)
 	var wgPeers []model.WireGuardPeerConfig
-	if wgConfig != nil {
-		wgPeers = append(wgPeers, wgConfig.Peers...)
+	if overlayWGConfig != nil {
+		wgPeers = append(wgPeers, overlayWGConfig.Peers...)
 	}
 
 	return &model.ConfigResponse{
@@ -298,13 +313,16 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			PublicKey: s.cfg.RelayPublicKey,
 			VirtualIP: s.cfg.RelayVirtualIP,
 		},
-		Peers:              peers,
-		WireGuard:          wgConfig,
-		WireGuardPeers:     wgPeers,
-		ExitNodes:          exitNodes,
-		SelectedExitNodeID: selectedExit,
-		Routes:             routes,
-		DNSMode:            "local",
+		Peers:                  peers,
+		OverlayWireGuard:       overlayWGConfig,
+		SelectedExitAttachment: nil,
+		HostedExitAttachments:  nil,
+		WireGuard:              overlayWGConfig,
+		WireGuardPeers:         wgPeers,
+		ExitNodes:              exitNodes,
+		SelectedExitNodeID:     selectedExit,
+		Routes:                 routes,
+		DNSMode:                "local",
 	}, true, nil
 }
 
@@ -352,13 +370,6 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 	if exitNode.Platform != model.PlatformLinux || !exitNode.AdvertiseExitNode {
 		return nil, ErrExitNodeNotFound
 	}
-	conflict, err := s.hasConflictingExitSelection(nodeID, req.ExitNodeID)
-	if err != nil {
-		return nil, err
-	}
-	if conflict {
-		return nil, ErrExitNodeConflict
-	}
 
 	version, err := s.upsertExitSelection(nodeID, req.ExitNodeID, true)
 	if err != nil {
@@ -368,14 +379,7 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 }
 
 func (s *Store) RelayPeers() ([]RelayPeer, error) {
-	activeExitNodes, err := s.activeExitNodes()
-	if err != nil {
-		return nil, err
-	}
-	if len(activeExitNodes) > 1 {
-		return nil, ErrExitNodeConflict
-	}
-	return s.relayPeersForActiveExitNodes(activeExitNodes)
+	return s.relayPeersForActiveExitNodes(nil)
 }
 
 func (s *Store) RelayBasePeers() ([]RelayPeer, error) {
@@ -411,82 +415,113 @@ ORDER BY name ASC
 }
 
 func (s *Store) RelayExitSelections() ([]RelayExitSelection, error) {
-	activeExitNodes, err := s.activeExitNodes()
+	plans, err := s.ExitRelayPlans()
 	if err != nil {
 		return nil, err
 	}
-	if len(activeExitNodes) > 1 {
-		return nil, ErrExitNodeConflict
+	if len(plans) == 0 {
+		return nil, nil
 	}
 
+	total := 0
+	for _, plan := range plans {
+		total += len(plan.AttachedClients)
+	}
+	selections := make([]RelayExitSelection, 0, total)
+	for _, plan := range plans {
+		for _, client := range plan.AttachedClients {
+			selections = append(selections, RelayExitSelection{
+				ClientNodeID:    client.NodeID,
+				ClientVirtualIP: client.VirtualIP,
+				ExitNodeID:      plan.ExitNodeID,
+			})
+		}
+	}
+	return selections, nil
+}
+
+func (s *Store) activeExitNodes() (map[string]struct{}, error) {
+	plans, err := s.ExitRelayPlans()
+	if err != nil {
+		return nil, err
+	}
+
+	active := make(map[string]struct{})
+	for _, plan := range plans {
+		active[plan.ExitNodeID] = struct{}{}
+	}
+	return active, nil
+}
+
+func (s *Store) ExitRelayPlans() ([]ExitRelayPlan, error) {
 	rows, err := s.db.Query(`
-SELECT c.id, c.virtual_ip, sel.exit_node_id
+SELECT e.id, e.name, e.virtual_ip, e.wg_public_key,
+	c.id, c.name, c.virtual_ip, c.wg_public_key
 FROM exit_node_selections sel
 JOIN nodes c ON c.id = sel.client_node_id
 JOIN nodes e ON e.id = sel.exit_node_id
 WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
   AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
-ORDER BY c.name ASC
+ORDER BY e.name ASC, c.name ASC
 `, string(model.RoleExitNode), string(model.PlatformLinux))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	selections := make([]RelayExitSelection, 0)
+	plans := make([]ExitRelayPlan, 0)
+	indexByExitNodeID := make(map[string]int)
 	for rows.Next() {
-		var item RelayExitSelection
-		if err := rows.Scan(&item.ClientNodeID, &item.ClientVirtualIP, &item.ExitNodeID); err != nil {
+		var (
+			exitNodeID        string
+			exitNodeName      string
+			exitNodeVirtualIP string
+			exitNodePublicKey string
+			clientNodeID      string
+			clientNodeName    string
+			clientVirtualIP   string
+			clientPublicKey   string
+		)
+		if err := rows.Scan(&exitNodeID, &exitNodeName, &exitNodeVirtualIP, &exitNodePublicKey, &clientNodeID, &clientNodeName, &clientVirtualIP, &clientPublicKey); err != nil {
 			return nil, err
 		}
-		selections = append(selections, item)
+		index, ok := indexByExitNodeID[exitNodeID]
+		if !ok {
+			plans = append(plans, ExitRelayPlan{
+				ExitNodeID:        exitNodeID,
+				ExitNodeName:      exitNodeName,
+				ExitNodeVirtualIP: exitNodeVirtualIP,
+				ExitNodePublicKey: exitNodePublicKey,
+			})
+			index = len(plans) - 1
+			indexByExitNodeID[exitNodeID] = index
+		}
+		plans[index].AttachedClients = append(plans[index].AttachedClients, ExitRelayClient{
+			NodeID:             clientNodeID,
+			NodeName:           clientNodeName,
+			VirtualIP:          clientVirtualIP,
+			WireGuardPublicKey: clientPublicKey,
+		})
 	}
-	return selections, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return plans, nil
 }
 
-func (s *Store) activeExitNodes() (map[string]struct{}, error) {
-	rows, err := s.db.Query(`
-SELECT DISTINCT sel.exit_node_id
-FROM exit_node_selections sel
-JOIN nodes e ON e.id = sel.exit_node_id
-WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
-  AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
-`, string(model.RoleExitNode), string(model.PlatformLinux))
+func (s *Store) ExitRelayPlanByExitNode(exitNodeID string) (*ExitRelayPlan, error) {
+	plans, err := s.ExitRelayPlans()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	active := make(map[string]struct{})
-	for rows.Next() {
-		var exitNodeID string
-		if err := rows.Scan(&exitNodeID); err != nil {
-			return nil, err
+	for _, plan := range plans {
+		if plan.ExitNodeID == exitNodeID {
+			copyPlan := plan
+			copyPlan.AttachedClients = append([]ExitRelayClient(nil), plan.AttachedClients...)
+			return &copyPlan, nil
 		}
-		active[exitNodeID] = struct{}{}
 	}
-	return active, rows.Err()
-}
-
-func (s *Store) hasConflictingExitSelection(nodeID, exitNodeID string) (bool, error) {
-	row := s.db.QueryRow(`
-SELECT 1
-FROM exit_node_selections sel
-JOIN nodes e ON e.id = sel.exit_node_id
-WHERE sel.enabled = 1 AND sel.exit_node_id IS NOT NULL AND sel.exit_node_id != ''
-  AND sel.client_node_id != ? AND sel.exit_node_id != ?
-  AND e.role = ? AND e.platform = ? AND e.advertise_exit_node = 1
-LIMIT 1
-`, nodeID, exitNodeID, string(model.RoleExitNode), string(model.PlatformLinux))
-	var exists int
-	err := row.Scan(&exists)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return false, err
+	return nil, nil
 }
 
 func (s *Store) getNode(nodeID string) (*model.Node, error) {

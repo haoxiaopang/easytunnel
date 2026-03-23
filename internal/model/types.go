@@ -103,6 +103,23 @@ type WireGuardConfig struct {
 	Peers         []WireGuardPeerConfig `json:"peers"`
 }
 
+type ExitRelayAttachment struct {
+	TunnelID            string   `json:"tunnel_id"`
+	ExitNodeID          string   `json:"exit_node_id"`
+	RelayEndpoint       string   `json:"relay_endpoint"`
+	RelayPublicKey      string   `json:"relay_public_key"`
+	AllowedIPs          []string `json:"allowed_ips"`
+	PersistentKeepalive int      `json:"persistent_keepalive,omitempty"`
+}
+
+type HostedExitRelayAttachment struct {
+	TunnelID            string   `json:"tunnel_id"`
+	RelayEndpoint       string   `json:"relay_endpoint"`
+	RelayPublicKey      string   `json:"relay_public_key"`
+	AllowedIPs          []string `json:"allowed_ips,omitempty"`
+	PersistentKeepalive int      `json:"persistent_keepalive,omitempty"`
+}
+
 type RouteSpec struct {
 	CIDR      string `json:"cidr"`
 	Via       string `json:"via"`
@@ -110,17 +127,20 @@ type RouteSpec struct {
 }
 
 type ConfigResponse struct {
-	Version            int64                 `json:"version"`
-	Self               Node                  `json:"self"`
-	Relay              RelayInfo             `json:"relay"`
-	Peers              []PeerInfo            `json:"peers"`
-	WireGuard          *WireGuardConfig      `json:"wireguard,omitempty"`
-	WireGuardPeers     []WireGuardPeerConfig `json:"wireguard_peers,omitempty"`
-	ExitNodes          []PeerInfo            `json:"exit_nodes"`
-	SelectedExitNodeID string                `json:"selected_exit_node_id,omitempty"`
-	Routes             []RouteSpec           `json:"routes"`
-	DNSMode            string                `json:"dns_mode"`
-	DNSServers         []string              `json:"dns_servers,omitempty"`
+	Version                int64                       `json:"version"`
+	Self                   Node                        `json:"self"`
+	Relay                  RelayInfo                   `json:"relay"`
+	Peers                  []PeerInfo                  `json:"peers"`
+	OverlayWireGuard       *WireGuardConfig            `json:"overlay_wireguard,omitempty"`
+	SelectedExitAttachment *ExitRelayAttachment        `json:"selected_exit_attachment,omitempty"`
+	HostedExitAttachments  []HostedExitRelayAttachment `json:"hosted_exit_attachments,omitempty"`
+	WireGuard              *WireGuardConfig            `json:"wireguard,omitempty"`
+	WireGuardPeers         []WireGuardPeerConfig       `json:"wireguard_peers,omitempty"`
+	ExitNodes              []PeerInfo                  `json:"exit_nodes"`
+	SelectedExitNodeID     string                      `json:"selected_exit_node_id,omitempty"`
+	Routes                 []RouteSpec                 `json:"routes"`
+	DNSMode                string                      `json:"dns_mode"`
+	DNSServers             []string                    `json:"dns_servers,omitempty"`
 }
 
 type ExitNodeSelectionRequest struct {

@@ -55,14 +55,15 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 8. 示例配置文件已经提供。
 9. 项目当前可以通过 `go build ./...` 编译通过，并能执行 `genkey` 冒烟测试。
 10. 已增加 WireGuard 设备封装、Linux 网络管理器和基础路由管理器。
-11. agent 已经开始直接消费控制面下发的完整 WireGuard 设备配置；在控制面返回 `wireguard` 配置时，会按其中的接口名、监听参数和 peers 列表创建或更新 WireGuard 设备，并设置接口地址与基础路由。
+11. agent 已经开始直接消费控制面下发的完整 WireGuard 设备配置；当前控制面已开始显式下发 `overlay_wireguard` 作为基础覆盖网配置，agent 会优先消费该字段，并继续兼容旧的 `wireguard` 字段，以便后续把 exit relay attachment 从基础 overlay 配置中拆出来。
 12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
 15. Linux `exit` 节点已具备最小 forwarding 与受控 NAT 工作流；在可确定出口源地址时使用 iptables `SNAT`，否则回退到 `MASQUERADE`。
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
-18. server 侧 relay 在检测到“不同客户端同时选择不同 exit 节点”的当前模型冲突时，已经可以回落到仅保留 `/32` peer 的安全基线，并清理残留 exit 策略路由；同时已提供对应冲突注入验证脚本。
+18. 旧的单 relay 冲突回落与冲突注入验证脚本仍保留，用于保护和回归验证历史数据面；但默认实现路径已经开始从“单 relay 冲突兜底”迁移到“overlay relay + per-exit relay instance”的模型。
+19. 控制面内部已经补上按 exit 节点聚合活动客户端集合的查询基础，并已把 server 侧 relay 的内部职责初步拆成 `OverlayRelayManager` 与 `ExitRelayPool` 两层兼容骨架；`ExitRelayPool` 现在已经会维护按 exit 节点分组的实例状态表，为实例预分配接口名、监听端口和私钥路径等运行时元数据，并通过统一的 `PrepareRuntime` / `CloseRuntime` 生命周期确保实例密钥材料可用。当前阶段，server 已可以同时 bring-up 多个活动 exit 实例，并在 `CurrentConfig` 中按客户端真实返回 `selected_exit_attachment`、按出口节点真实返回带客户端 `/32` 集合的 `hosted_exit_attachments`；agent 也已开始同时消费这两类 attachment peer，并在 selected attachment 存在时剥离 overlay peer 上的默认前缀所有权，使系统默认路由仍指向隧道接口时，默认流量开始实际命中对应 attachment。当前尚未补的是“多客户端分别选择不同 exit 节点”的端到端实验脚本与系统级回归验证。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
@@ -282,6 +283,12 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 将节点虚拟 IP 绑定到接口
 3. 安装控制面下发的基础路由
 
+当前控制面返回的 WireGuard 相关字段处于过渡阶段：
+
+1. `overlay_wireguard` 表示基础覆盖网接入配置，后续会成为主字段。
+2. 旧的 `wireguard` 和 `wireguard_peers` 仍保留，用于兼容当前 agent 和单 relay 数据面。
+3. `selected_exit_attachment` 已开始由服务端按真实实例状态返回，agent 也会把它追加为本地 WireGuard peer；当 attachment 存在时，agent 会剥离 overlay peer 上的默认前缀所有权，让现有的系统默认路由继续指向隧道接口时，默认流量开始实际切到 attachment。`hosted_exit_attachments` 现在也会按出口节点返回带客户端 `/32` 的 attachment 集合，agent 会把它们追加为出口节点本地 peer，用于把对应客户端流量回送到各自的 exit relay instance；当前仍缺少多-exit 并发场景的端到端验证。
+
 如果当前节点角色是 `exit`，agent 还会继续尝试：
 
 1. 探测宿主机到公网的出接口
@@ -413,7 +420,7 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
 
 - [ ] 继续完善服务端 WireGuard 中继面的异常恢复与清理回滚
-- [ ] 为多出口并发设计并实现新的 relay 数据面模型
+- [ ] 为多出口并发设计并实现新的 relay 数据面模型（设计草案见 [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)）
 - [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
 - [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
 - [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑

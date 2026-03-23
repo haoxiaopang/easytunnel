@@ -525,10 +525,136 @@ func buildExitNATConfig(routeInfo *platform.RouteInfo, overlayCIDR *net.IPNet) *
 }
 
 func tunnelInterfaceName(cfgResp *model.ConfigResponse) string {
+	if cfgResp != nil && cfgResp.OverlayWireGuard != nil && strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName) != "" {
+		return strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName)
+	}
 	if cfgResp != nil && cfgResp.WireGuard != nil && strings.TrimSpace(cfgResp.WireGuard.InterfaceName) != "" {
 		return strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
 	}
 	return defaultInterfaceName
+}
+
+func peerConfigsFromModel(peers []model.WireGuardPeerConfig) []wg.PeerConfig {
+	converted := make([]wg.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		if strings.TrimSpace(peer.PublicKey) == "" {
+			continue
+		}
+		converted = append(converted, wg.PeerConfig{
+			PublicKey:           peer.PublicKey,
+			Endpoint:            peer.Endpoint,
+			AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
+			PersistentKeepalive: peer.PersistentKeepalive,
+		})
+	}
+	return converted
+}
+
+func exitAttachmentPeerFromConfig(cfgResp *model.ConfigResponse) (wg.PeerConfig, bool) {
+	if cfgResp == nil || cfgResp.SelectedExitAttachment == nil {
+		return wg.PeerConfig{}, false
+	}
+	attachment := cfgResp.SelectedExitAttachment
+	if strings.TrimSpace(attachment.RelayPublicKey) == "" || strings.TrimSpace(attachment.RelayEndpoint) == "" {
+		return wg.PeerConfig{}, false
+	}
+	allowedIPs := make([]string, 0, len(attachment.AllowedIPs))
+	for _, allowedIP := range attachment.AllowedIPs {
+		if strings.TrimSpace(allowedIP) == "" {
+			continue
+		}
+		allowedIPs = append(allowedIPs, allowedIP)
+	}
+	if len(allowedIPs) == 0 {
+		return wg.PeerConfig{}, false
+	}
+	return wg.PeerConfig{
+		PublicKey:           attachment.RelayPublicKey,
+		Endpoint:            attachment.RelayEndpoint,
+		AllowedIPs:          allowedIPs,
+		PersistentKeepalive: attachment.PersistentKeepalive,
+	}, true
+}
+
+func hostedAttachmentPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
+	if cfgResp == nil || len(cfgResp.HostedExitAttachments) == 0 {
+		return nil
+	}
+	peers := make([]wg.PeerConfig, 0, len(cfgResp.HostedExitAttachments))
+	for _, attachment := range cfgResp.HostedExitAttachments {
+		if strings.TrimSpace(attachment.RelayPublicKey) == "" || strings.TrimSpace(attachment.RelayEndpoint) == "" {
+			continue
+		}
+		allowedIPs := make([]string, 0, len(attachment.AllowedIPs))
+		for _, allowedIP := range attachment.AllowedIPs {
+			if strings.TrimSpace(allowedIP) == "" {
+				continue
+			}
+			allowedIPs = append(allowedIPs, allowedIP)
+		}
+		if len(allowedIPs) == 0 {
+			continue
+		}
+		peers = append(peers, wg.PeerConfig{
+			PublicKey:           attachment.RelayPublicKey,
+			Endpoint:            attachment.RelayEndpoint,
+			AllowedIPs:          allowedIPs,
+			PersistentKeepalive: attachment.PersistentKeepalive,
+		})
+	}
+	return peers
+}
+
+func hasExitAttachment(cfgResp *model.ConfigResponse) bool {
+	_, ok := exitAttachmentPeerFromConfig(cfgResp)
+	return ok
+}
+
+func isAttachmentDefaultCIDR(cidr string) bool {
+	trimmed := strings.TrimSpace(cidr)
+	switch trimmed {
+	case "0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripDefaultAllowedIPsFromPeers(peers []wg.PeerConfig) []wg.PeerConfig {
+	if len(peers) == 0 {
+		return peers
+	}
+	trimmed := make([]wg.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		copyPeer := wg.PeerConfig{
+			PublicKey:           peer.PublicKey,
+			Endpoint:            peer.Endpoint,
+			PersistentKeepalive: peer.PersistentKeepalive,
+		}
+		if len(peer.AllowedIPs) > 0 {
+			copyPeer.AllowedIPs = make([]string, 0, len(peer.AllowedIPs))
+			for _, allowedIP := range peer.AllowedIPs {
+				if isAttachmentDefaultCIDR(allowedIP) {
+					continue
+				}
+				copyPeer.AllowedIPs = append(copyPeer.AllowedIPs, allowedIP)
+			}
+		}
+		trimmed = append(trimmed, copyPeer)
+	}
+	return trimmed
+}
+
+func appendPeerIfMissing(peers []wg.PeerConfig, candidate wg.PeerConfig) []wg.PeerConfig {
+	if strings.TrimSpace(candidate.PublicKey) == "" {
+		return peers
+	}
+	for _, peer := range peers {
+		if peer.PublicKey == candidate.PublicKey {
+			return peers
+		}
+	}
+	return append(peers, candidate)
 }
 
 func collectAllowedIPs(routes []model.RouteSpec) []string {
@@ -547,56 +673,123 @@ func collectAllowedIPs(routes []model.RouteSpec) []string {
 	return allowed
 }
 
+func collectOverlayAllowedIPs(routes []model.RouteSpec, useAttachment bool) []string {
+	allowed := collectAllowedIPs(routes)
+	if !useAttachment {
+		return allowed
+	}
+	trimmed := make([]string, 0, len(allowed))
+	for _, cidr := range allowed {
+		if isAttachmentDefaultCIDR(cidr) {
+			continue
+		}
+		trimmed = append(trimmed, cidr)
+	}
+	if len(trimmed) == 0 {
+		trimmed = append(trimmed, "10.10.0.0/24")
+	}
+	return trimmed
+}
+
 func wireGuardPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
 	if cfgResp == nil {
 		return nil
 	}
+	useAttachment := hasExitAttachment(cfgResp)
+	if cfgResp.OverlayWireGuard != nil {
+		peers := peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers)
+		if useAttachment {
+			peers = stripDefaultAllowedIPsFromPeers(peers)
+		}
+		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
+			peers = appendPeerIfMissing(peers, hostedPeer)
+		}
+		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+			peers = appendPeerIfMissing(peers, attachmentPeer)
+		}
+		if len(peers) > 0 {
+			return peers
+		}
+	}
 	if len(cfgResp.WireGuardPeers) > 0 {
-		peers := make([]wg.PeerConfig, 0, len(cfgResp.WireGuardPeers))
-		for _, peer := range cfgResp.WireGuardPeers {
-			if strings.TrimSpace(peer.PublicKey) == "" {
-				continue
-			}
-			peers = append(peers, wg.PeerConfig{
-				PublicKey:           peer.PublicKey,
-				Endpoint:            peer.Endpoint,
-				AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
-				PersistentKeepalive: peer.PersistentKeepalive,
-			})
+		peers := peerConfigsFromModel(cfgResp.WireGuardPeers)
+		if useAttachment {
+			peers = stripDefaultAllowedIPsFromPeers(peers)
+		}
+		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
+			peers = appendPeerIfMissing(peers, hostedPeer)
+		}
+		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+			peers = appendPeerIfMissing(peers, attachmentPeer)
 		}
 		return peers
 	}
 	if strings.TrimSpace(cfgResp.Relay.PublicKey) == "" {
+		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+			return []wg.PeerConfig{attachmentPeer}
+		}
 		return nil
 	}
-	return []wg.PeerConfig{{
+	peers := []wg.PeerConfig{{
 		PublicKey:           cfgResp.Relay.PublicKey,
 		Endpoint:            cfgResp.Relay.Endpoint,
-		AllowedIPs:          collectAllowedIPs(cfgResp.Routes),
+		AllowedIPs:          collectOverlayAllowedIPs(cfgResp.Routes, useAttachment),
 		PersistentKeepalive: 25,
 	}}
+	for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
+		peers = appendPeerIfMissing(peers, hostedPeer)
+	}
+	if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+		peers = appendPeerIfMissing(peers, attachmentPeer)
+	}
+	return peers
 }
 
 func wireGuardConfigFromControl(privateKey string, cfgResp *model.ConfigResponse) (wg.Config, bool) {
 	if cfgResp == nil {
 		return wg.Config{}, false
 	}
+	useAttachment := hasExitAttachment(cfgResp)
+	if cfgResp.OverlayWireGuard != nil {
+		interfaceName := strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName)
+		if interfaceName == "" {
+			interfaceName = defaultInterfaceName
+		}
+		peers := peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers)
+		if useAttachment {
+			peers = stripDefaultAllowedIPsFromPeers(peers)
+		}
+		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
+			peers = appendPeerIfMissing(peers, hostedPeer)
+		}
+		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+			peers = appendPeerIfMissing(peers, attachmentPeer)
+		}
+		if len(peers) == 0 {
+			return wg.Config{}, false
+		}
+		return wg.Config{
+			InterfaceName: interfaceName,
+			PrivateKey:    privateKey,
+			ListenPort:    cfgResp.OverlayWireGuard.ListenPort,
+			MTU:           cfgResp.OverlayWireGuard.MTU,
+			Peers:         peers,
+		}, true
+	}
 	if cfgResp.WireGuard != nil {
 		interfaceName := strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
 		if interfaceName == "" {
 			interfaceName = defaultInterfaceName
 		}
-		peers := make([]wg.PeerConfig, 0, len(cfgResp.WireGuard.Peers))
-		for _, peer := range cfgResp.WireGuard.Peers {
-			if strings.TrimSpace(peer.PublicKey) == "" {
-				continue
-			}
-			peers = append(peers, wg.PeerConfig{
-				PublicKey:           peer.PublicKey,
-				Endpoint:            peer.Endpoint,
-				AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
-				PersistentKeepalive: peer.PersistentKeepalive,
-			})
+		peers := peerConfigsFromModel(cfgResp.WireGuard.Peers)
+		if useAttachment {
+			peers = stripDefaultAllowedIPsFromPeers(peers)
+		}
+		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
+			peers = appendPeerIfMissing(peers, hostedPeer)
+		}
+		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
+			peers = appendPeerIfMissing(peers, attachmentPeer)
 		}
 		if len(peers) == 0 {
 			return wg.Config{}, false

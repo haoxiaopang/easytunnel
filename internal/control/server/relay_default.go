@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"easytunnel/internal/config"
+	"easytunnel/internal/model"
 )
 
 type RelayManager struct{}
@@ -37,4 +38,9 @@ func (m *RelayManager) Close() error {
 
 func (m *RelayManager) Status() RelayStatus {
 	return RelayStatus{Mode: "unsupported", Reason: "relay manager is only supported on linux"}
+}
+
+func (m *RelayManager) EnrichConfigSnapshot(_ string, snapshot *model.ConfigResponse) error {
+	_ = snapshot
+	return nil
 }
