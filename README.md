@@ -129,13 +129,13 @@ agent 调用控制面 API 的客户端封装。
 SQLite 存储、节点注册、心跳、配置版本、出口节点选择，以及配置快照生成逻辑。
 
 7. [internal/control/server/relay.go](internal/control/server/relay.go)
-server 侧 relay 管理入口，负责 overlay relay 状态同步与 direct-tunnel 相关配置增强。
+server 侧 relay 管理入口，负责 overlay relay 状态同步，以及 selected-exit 和 hosted-exit tunnel 配置增强。
 
 8. [internal/control/server/relay_overlay_linux.go](internal/control/server/relay_overlay_linux.go)
 Linux 下的基础 overlay relay 设备管理。
 
 9. [internal/control/server/relay_exit_pool_linux.go](internal/control/server/relay_exit_pool_linux.go)
-基于基础 overlay relay 的 server 侧同步编排，以及 direct-tunnel 相关运行态准备。
+基于基础 overlay relay 的 server 侧 exit tunnel runtime 同步与生命周期收敛。
 
 10. [internal/model/types.go](internal/model/types.go)
 控制面和 agent 共用的数据模型，包括 `overlay_wireguard`、`selected_exit_tunnel`、`hosted_exit_tunnels` 等结构。
@@ -167,10 +167,13 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 20. [scripts/multi-exit-lab.sh](scripts/multi-exit-lab.sh)
 当前多出口 direct-tunnel 实验验证脚本。
 
-21. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+21. [scripts/exit-recovery-lab.sh](scripts/exit-recovery-lab.sh)
+验证 exit agent 异常退出后，启动恢复逻辑是否会清理残留 tunnel、FORWARD、NAT 和 forwarding 状态。
+
+22. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
 当前多出口架构设计文档。
 
-22. [configs/real-env](configs/real-env)
+23. [configs/real-env](configs/real-env)
 真实环境配置样例目录。
 
 ## 控制面 API
@@ -352,7 +355,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理。
 
 ## 出口节点脚本
 
@@ -407,6 +410,23 @@ sudo bash scripts/exit-node-lab.sh --keep
 sudo bash scripts/multi-exit-lab.sh
 ```
 
+仓库还提供一个异常恢复验证脚本：[scripts/exit-recovery-lab.sh](scripts/exit-recovery-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 先建立单出口真实出网路径，并确认 exit 节点已经持久化 `exit_service_snapshot`。
+2. 直接杀掉 exit agent 进程，模拟异常退出。
+3. 验证异常退出后 tunnel、FORWARD、NAT 和 forwarding 状态仍残留在系统里。
+4. 停掉 server，在控制面不可达的情况下重启 exit agent。
+5. 验证启动恢复逻辑会根据本地 state 清理残留 tunnel、FORWARD、NAT，并把 `ip_forward` 恢复到 `0`。
+6. 验证清理完成后，本地 state 中的 `exit_service_snapshot` 也会被清空。
+
+运行方式：
+
+```bash
+sudo bash scripts/exit-recovery-lab.sh
+```
+
 ## 开发路线
 
 按当前实施进度，工作可以分为六个切片；其中前四个切片已经完成或基本打通，后两个切片仍主要处于待实现状态：
@@ -451,7 +471,7 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
 - [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
-- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 direct-tunnel 相关配置
+- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 exit tunnel 相关配置和运行态
 
 ### 一期剩余工作
 

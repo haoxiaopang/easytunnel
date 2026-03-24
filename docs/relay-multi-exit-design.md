@@ -168,6 +168,17 @@ type HostedExitTunnel struct {
 2. 多出口实现已经完成从“双层 WG attachment”到“overlay + IP tunnel”的切换。
 3. `scripts/multi-exit-lab.sh` 已经可以验证 overlay 连通性、selected exit overlay 可达性、默认路由切换、exit 侧 NAT/FORWARD，以及两个不同出口的真实 HTTP 出网。
 4. server 侧历史 experimental per-exit WG relay、监听 namespace 和实验策略路由过渡层已经从主实现中删除。
+5. server 当前只同步基础 overlay relay peers 和 direct-tunnel 相关配置增强，不再维护单出口兼容策略路由，也不再暴露对应的路由计数状态。
+
+当前服务端可见运行状态已经收敛为：
+
+1. `mode`
+2. `reason`
+3. `applied_peer_count`
+4. `exit_instance_count`
+5. `forwarding_managed`
+
+这与当前实现边界一致：server 只需要表达 overlay relay 是否正常、当前管理了多少 peer、是否存在 exit tunnel 运行态实例，以及是否介入了 forwarding 管理；它不再追踪历史兼容路由层的计数。
 
 因此，当前文档结论应当明确为：
 

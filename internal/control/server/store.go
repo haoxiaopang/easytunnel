@@ -36,19 +36,19 @@ type RelayPeer struct {
 	AllowedIPs         []string
 }
 
-type ExitRelayClient struct {
+type ExitTunnelClient struct {
 	NodeID             string
 	NodeName           string
 	VirtualIP          string
 	WireGuardPublicKey string
 }
 
-type ExitRelayPlan struct {
+type ExitTunnelPlan struct {
 	ExitNodeID        string
 	ExitNodeName      string
 	ExitNodeVirtualIP string
 	ExitNodePublicKey string
-	AttachedClients   []ExitRelayClient
+	AttachedClients   []ExitTunnelClient
 }
 
 func OpenStore(cfg *config.ServerConfig) (*Store, error) {
@@ -398,7 +398,7 @@ ORDER BY name ASC
 	return peers, rows.Err()
 }
 
-func (s *Store) ExitRelayPlans() ([]ExitRelayPlan, error) {
+func (s *Store) ExitTunnelPlans() ([]ExitTunnelPlan, error) {
 	rows, err := s.db.Query(`
 SELECT e.id, e.name, e.virtual_ip, e.wg_public_key,
 	c.id, c.name, c.virtual_ip, c.wg_public_key
@@ -414,7 +414,7 @@ ORDER BY e.name ASC, c.name ASC
 	}
 	defer rows.Close()
 
-	plans := make([]ExitRelayPlan, 0)
+	plans := make([]ExitTunnelPlan, 0)
 	indexByExitNodeID := make(map[string]int)
 	for rows.Next() {
 		var (
@@ -432,7 +432,7 @@ ORDER BY e.name ASC, c.name ASC
 		}
 		index, ok := indexByExitNodeID[exitNodeID]
 		if !ok {
-			plans = append(plans, ExitRelayPlan{
+			plans = append(plans, ExitTunnelPlan{
 				ExitNodeID:        exitNodeID,
 				ExitNodeName:      exitNodeName,
 				ExitNodeVirtualIP: exitNodeVirtualIP,
@@ -441,7 +441,7 @@ ORDER BY e.name ASC, c.name ASC
 			index = len(plans) - 1
 			indexByExitNodeID[exitNodeID] = index
 		}
-		plans[index].AttachedClients = append(plans[index].AttachedClients, ExitRelayClient{
+		plans[index].AttachedClients = append(plans[index].AttachedClients, ExitTunnelClient{
 			NodeID:             clientNodeID,
 			NodeName:           clientNodeName,
 			VirtualIP:          clientVirtualIP,
@@ -454,15 +454,15 @@ ORDER BY e.name ASC, c.name ASC
 	return plans, nil
 }
 
-func (s *Store) ExitRelayPlanByExitNode(exitNodeID string) (*ExitRelayPlan, error) {
-	plans, err := s.ExitRelayPlans()
+func (s *Store) ExitTunnelPlanByExitNode(exitNodeID string) (*ExitTunnelPlan, error) {
+	plans, err := s.ExitTunnelPlans()
 	if err != nil {
 		return nil, err
 	}
 	for _, plan := range plans {
 		if plan.ExitNodeID == exitNodeID {
 			copyPlan := plan
-			copyPlan.AttachedClients = append([]ExitRelayClient(nil), plan.AttachedClients...)
+			copyPlan.AttachedClients = append([]ExitTunnelClient(nil), plan.AttachedClients...)
 			return &copyPlan, nil
 		}
 	}

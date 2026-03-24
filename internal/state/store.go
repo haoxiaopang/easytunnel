@@ -12,15 +12,45 @@ import (
 )
 
 type LocalState struct {
-	NodeID                    string                   `json:"node_id"`
-	AuthToken                 string                   `json:"auth_token"`
-	VirtualIP                 string                   `json:"virtual_ip"`
-	LastReceivedConfigVersion int64                    `json:"last_received_config_version,omitempty"`
-	LastAppliedConfigVersion  int64                    `json:"last_applied_config_version"`
-	SelectedExitNodeID        string                   `json:"selected_exit_node_id,omitempty"`
-	PrivateKeyPath            string                   `json:"private_key_path,omitempty"`
-	LastReceivedConfig        *model.ConfigResponse    `json:"last_received_config,omitempty"`
-	RouteSnapshot             *route.PersistedSnapshot `json:"route_snapshot,omitempty"`
+	NodeID                    string                        `json:"node_id"`
+	AuthToken                 string                        `json:"auth_token"`
+	VirtualIP                 string                        `json:"virtual_ip"`
+	LastReceivedConfigVersion int64                         `json:"last_received_config_version,omitempty"`
+	LastAppliedConfigVersion  int64                         `json:"last_applied_config_version"`
+	SelectedExitNodeID        string                        `json:"selected_exit_node_id,omitempty"`
+	PrivateKeyPath            string                        `json:"private_key_path,omitempty"`
+	LastReceivedConfig        *model.ConfigResponse         `json:"last_received_config,omitempty"`
+	RouteSnapshot             *route.PersistedSnapshot      `json:"route_snapshot,omitempty"`
+	ExitServiceSnapshot       *PersistedExitServiceSnapshot `json:"exit_service_snapshot,omitempty"`
+}
+
+type PersistedExitServiceSnapshot struct {
+	ForwardRuleConfigs []PersistedForwardRuleConfig `json:"forward_rule_configs,omitempty"`
+	ExitTunnelConfigs  []PersistedIPTunnelConfig    `json:"exit_tunnel_configs,omitempty"`
+	NATConfigs         []PersistedNATConfig         `json:"nat_configs,omitempty"`
+	ForwardingManaged  bool                         `json:"forwarding_managed,omitempty"`
+}
+
+type PersistedForwardRuleConfig struct {
+	Enabled    bool   `json:"enabled,omitempty"`
+	Inbound    string `json:"inbound,omitempty"`
+	Outbound   string `json:"outbound,omitempty"`
+	SourceCIDR string `json:"source_cidr,omitempty"`
+}
+
+type PersistedIPTunnelConfig struct {
+	Name        string `json:"name,omitempty"`
+	Local       string `json:"local,omitempty"`
+	Remote      string `json:"remote,omitempty"`
+	AddressCIDR string `json:"address_cidr,omitempty"`
+}
+
+type PersistedNATConfig struct {
+	Enabled    bool   `json:"enabled,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Outbound   string `json:"outbound,omitempty"`
+	SourceCIDR string `json:"source_cidr,omitempty"`
+	ToSource   string `json:"to_source,omitempty"`
 }
 
 type Store struct {

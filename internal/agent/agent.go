@@ -72,14 +72,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err := r.routes.Apply(context.Background(), nil); err != nil {
 			log.Printf("remove managed routes: %v", err)
 		}
-		if localState != nil {
-			localState.RouteSnapshot = r.routes.PersistedSnapshot()
-			if err := r.store.Save(localState); err != nil {
-				log.Printf("save local state after route cleanup: %v", err)
-			}
-		}
 		if err := r.teardownExitServices(context.Background()); err != nil {
 			log.Printf("teardown exit services: %v", err)
+		}
+		if localState != nil {
+			if err := persistRuntimeState(r.store, localState, r); err != nil {
+				log.Printf("save local state after route cleanup: %v", err)
+			}
 		}
 		if r.wgDevice != nil {
 			if err := r.wgDevice.Close(); err != nil {
@@ -99,6 +98,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	if err := r.routes.PrepareRecovery(localState.RouteSnapshot); err != nil {
 		return fmt.Errorf("prepare route recovery: %w", err)
+	}
+	if err := r.loadPersistedExitServiceSnapshot(localState.ExitServiceSnapshot); err != nil {
+		return fmt.Errorf("prepare exit service recovery: %w", err)
+	}
+	if localState.ExitServiceSnapshot != nil {
+		if err := r.teardownExitServices(ctx); err != nil {
+			return fmt.Errorf("teardown recovered exit services: %w", err)
+		}
+		if err := persistRuntimeState(r.store, localState, r); err != nil {
+			return fmt.Errorf("save local state after exit service cleanup: %w", err)
+		}
 	}
 	privateKeyPath := r.cfg.PrivateKeyPath
 	if privateKeyPath == "" {
@@ -163,8 +173,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 		localState.LastAppliedConfigVersion = configResp.Version
 		localState.SelectedExitNodeID = configResp.SelectedExitNodeID
-		localState.RouteSnapshot = r.routes.PersistedSnapshot()
-		if err := r.store.Save(localState); err != nil {
+		if err := persistRuntimeState(r.store, localState, r); err != nil {
 			return err
 		}
 	}
@@ -218,8 +227,7 @@ func (r *Runner) Run(ctx context.Context) error {
 					}
 					localState.LastAppliedConfigVersion = cfgResp.Version
 					localState.SelectedExitNodeID = cfgResp.SelectedExitNodeID
-					localState.RouteSnapshot = r.routes.PersistedSnapshot()
-					if err := r.store.Save(localState); err != nil {
+					if err := persistRuntimeState(r.store, localState, r); err != nil {
 						return err
 					}
 					r.state = StateConnected
@@ -240,6 +248,15 @@ func persistReceivedConfig(store *state.Store, localState *state.LocalState, cfg
 	}
 	localState.LastReceivedConfigVersion = cfgResp.Version
 	localState.LastReceivedConfig = cfgResp
+	return store.Save(localState)
+}
+
+func persistRuntimeState(store *state.Store, localState *state.LocalState, runner *Runner) error {
+	if store == nil || localState == nil || runner == nil {
+		return nil
+	}
+	localState.RouteSnapshot = runner.routes.PersistedSnapshot()
+	localState.ExitServiceSnapshot = runner.persistedExitServiceSnapshot()
 	return store.Save(localState)
 }
 
@@ -285,11 +302,19 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		return err
 	}
 	if err := r.applySelectedExitTunnels(ctx, selectedTunnelConfigs); err != nil {
-		return err
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
+		if rollbackErr != nil {
+			return fmt.Errorf("apply selected exit tunnels: %w (rollback failed: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("apply selected exit tunnels: %w", err)
 	}
 	r.routes.SetExitRoute(selectedExitIfName, selectedExitGateway)
 	if err := r.routes.Apply(ctx, cfgResp.Routes); err != nil {
-		return err
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
+		if rollbackErr != nil {
+			return fmt.Errorf("apply routes: %w (rollback failed: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("apply routes: %w", err)
 	}
 	if err := r.configureExitServices(ctx, cfgResp); err != nil {
 		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
@@ -368,10 +393,12 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		}
 		r.forwardingManaged = true
 	}
+	r.exitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(tunnelConfigs))
 	for _, tunnelCfg := range tunnelConfigs {
 		if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil {
 			return err
 		}
+		r.exitTunnelConfigs = append(r.exitTunnelConfigs, tunnelCfg)
 	}
 	r.forwardRuleConfigs = make([]platform.ForwardRuleConfig, 0, len(forwardingRules))
 	for _, forwardCfg := range forwardingRules {
@@ -380,7 +407,6 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		}
 		r.forwardRuleConfigs = append(r.forwardRuleConfigs, forwardCfg)
 	}
-	r.exitTunnelConfigs = cloneIPTunnelConfigs(tunnelConfigs)
 	r.natConfigs = make([]platform.NATConfig, 0, len(natConfigs))
 	for _, natCfg := range natConfigs {
 		if err := r.network.ApplyNAT(ctx, natCfg); err != nil {
@@ -428,6 +454,126 @@ type exitServiceSnapshot struct {
 	exitTunnelConfigs  []platform.IPTunnelConfig
 	natConfigs         []platform.NATConfig
 	forwardingManaged  bool
+}
+
+func (r *Runner) persistedExitServiceSnapshot() *state.PersistedExitServiceSnapshot {
+	if len(r.forwardRuleConfigs) == 0 && len(r.exitTunnelConfigs) == 0 && len(r.natConfigs) == 0 && !r.forwardingManaged {
+		return nil
+	}
+	persisted := &state.PersistedExitServiceSnapshot{ForwardingManaged: r.forwardingManaged}
+	if len(r.forwardRuleConfigs) > 0 {
+		persisted.ForwardRuleConfigs = make([]state.PersistedForwardRuleConfig, 0, len(r.forwardRuleConfigs))
+		for _, cfg := range r.forwardRuleConfigs {
+			item := state.PersistedForwardRuleConfig{Enabled: cfg.Enabled, Inbound: cfg.Inbound, Outbound: cfg.Outbound}
+			if cfg.SourceCIDR != nil {
+				item.SourceCIDR = cfg.SourceCIDR.String()
+			}
+			persisted.ForwardRuleConfigs = append(persisted.ForwardRuleConfigs, item)
+		}
+	}
+	if len(r.exitTunnelConfigs) > 0 {
+		persisted.ExitTunnelConfigs = make([]state.PersistedIPTunnelConfig, 0, len(r.exitTunnelConfigs))
+		for _, cfg := range r.exitTunnelConfigs {
+			item := state.PersistedIPTunnelConfig{Name: cfg.Name}
+			if cfg.Local != nil {
+				item.Local = cfg.Local.String()
+			}
+			if cfg.Remote != nil {
+				item.Remote = cfg.Remote.String()
+			}
+			if cfg.AddressCIDR != nil {
+				item.AddressCIDR = cfg.AddressCIDR.String()
+			}
+			persisted.ExitTunnelConfigs = append(persisted.ExitTunnelConfigs, item)
+		}
+	}
+	if len(r.natConfigs) > 0 {
+		persisted.NATConfigs = make([]state.PersistedNATConfig, 0, len(r.natConfigs))
+		for _, cfg := range r.natConfigs {
+			item := state.PersistedNATConfig{Enabled: cfg.Enabled, Mode: string(cfg.Mode), Outbound: cfg.Outbound}
+			if cfg.SourceCIDR != nil {
+				item.SourceCIDR = cfg.SourceCIDR.String()
+			}
+			if cfg.ToSource != nil {
+				item.ToSource = cfg.ToSource.String()
+			}
+			persisted.NATConfigs = append(persisted.NATConfigs, item)
+		}
+	}
+	return persisted
+}
+
+func (r *Runner) loadPersistedExitServiceSnapshot(snapshot *state.PersistedExitServiceSnapshot) error {
+	r.forwardRuleConfigs = nil
+	r.exitTunnelConfigs = nil
+	r.natConfigs = nil
+	r.forwardingManaged = false
+	if snapshot == nil {
+		return nil
+	}
+	if len(snapshot.ForwardRuleConfigs) > 0 {
+		r.forwardRuleConfigs = make([]platform.ForwardRuleConfig, 0, len(snapshot.ForwardRuleConfigs))
+		for _, cfg := range snapshot.ForwardRuleConfigs {
+			item := platform.ForwardRuleConfig{Enabled: cfg.Enabled, Inbound: cfg.Inbound, Outbound: cfg.Outbound}
+			if strings.TrimSpace(cfg.SourceCIDR) != "" {
+				_, cidr, err := net.ParseCIDR(strings.TrimSpace(cfg.SourceCIDR))
+				if err != nil {
+					return fmt.Errorf("parse persisted forward source cidr %q: %w", cfg.SourceCIDR, err)
+				}
+				item.SourceCIDR = cidr
+			}
+			r.forwardRuleConfigs = append(r.forwardRuleConfigs, item)
+		}
+	}
+	if len(snapshot.ExitTunnelConfigs) > 0 {
+		r.exitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(snapshot.ExitTunnelConfigs))
+		for _, cfg := range snapshot.ExitTunnelConfigs {
+			item := platform.IPTunnelConfig{Name: cfg.Name}
+			if strings.TrimSpace(cfg.Local) != "" {
+				item.Local = net.ParseIP(strings.TrimSpace(cfg.Local))
+				if item.Local == nil {
+					return fmt.Errorf("parse persisted tunnel local ip %q", cfg.Local)
+				}
+			}
+			if strings.TrimSpace(cfg.Remote) != "" {
+				item.Remote = net.ParseIP(strings.TrimSpace(cfg.Remote))
+				if item.Remote == nil {
+					return fmt.Errorf("parse persisted tunnel remote ip %q", cfg.Remote)
+				}
+			}
+			if strings.TrimSpace(cfg.AddressCIDR) != "" {
+				ip, cidr, err := net.ParseCIDR(strings.TrimSpace(cfg.AddressCIDR))
+				if err != nil {
+					return fmt.Errorf("parse persisted tunnel cidr %q: %w", cfg.AddressCIDR, err)
+				}
+				cidr.IP = ip
+				item.AddressCIDR = cidr
+			}
+			r.exitTunnelConfigs = append(r.exitTunnelConfigs, item)
+		}
+	}
+	if len(snapshot.NATConfigs) > 0 {
+		r.natConfigs = make([]platform.NATConfig, 0, len(snapshot.NATConfigs))
+		for _, cfg := range snapshot.NATConfigs {
+			item := platform.NATConfig{Enabled: cfg.Enabled, Mode: platform.NATMode(cfg.Mode), Outbound: cfg.Outbound}
+			if strings.TrimSpace(cfg.SourceCIDR) != "" {
+				_, cidr, err := net.ParseCIDR(strings.TrimSpace(cfg.SourceCIDR))
+				if err != nil {
+					return fmt.Errorf("parse persisted nat source cidr %q: %w", cfg.SourceCIDR, err)
+				}
+				item.SourceCIDR = cidr
+			}
+			if strings.TrimSpace(cfg.ToSource) != "" {
+				item.ToSource = net.ParseIP(strings.TrimSpace(cfg.ToSource))
+				if item.ToSource == nil {
+					return fmt.Errorf("parse persisted nat to-source %q", cfg.ToSource)
+				}
+			}
+			r.natConfigs = append(r.natConfigs, item)
+		}
+	}
+	r.forwardingManaged = snapshot.ForwardingManaged
+	return nil
 }
 
 func cloneForwardRuleConfigs(configs []platform.ForwardRuleConfig) []platform.ForwardRuleConfig {
@@ -584,7 +730,12 @@ func (r *Runner) applySelectedExitTunnels(ctx context.Context, configs []platfor
 			return err
 		}
 	}
+	r.exitTunnelConfigs = nil
 	if err := applyTunnelConfigs(ctx, r.network, configs); err != nil {
+		if rollbackErr := applyTunnelConfigs(ctx, r.network, current); rollbackErr != nil {
+			return fmt.Errorf("apply selected exit tunnels: %w (restore previous tunnels failed: %v)", err, rollbackErr)
+		}
+		r.exitTunnelConfigs = cloneIPTunnelConfigs(current)
 		return err
 	}
 	r.exitTunnelConfigs = cloneIPTunnelConfigs(configs)

@@ -18,12 +18,12 @@ import (
 )
 
 type RelayManager struct {
-	cfg      *config.ServerConfig
-	store    *Store
-	overlay  *OverlayRelayManager
-	exitPool *ExitRelayPool
-	mu       sync.Mutex
-	closed   bool
+	cfg         *config.ServerConfig
+	store       *Store
+	overlay     *OverlayRelayManager
+	exitTunnels *ExitTunnelPool
+	mu          sync.Mutex
+	closed      bool
 }
 
 const relayModeNormal = "normal"
@@ -45,18 +45,18 @@ type OverlayRelayManager struct {
 	forwardingManaged bool
 }
 
-type ExitRelayPool struct {
+type ExitTunnelPool struct {
 	cfg        *config.ServerConfig
 	store      *Store
-	instances  map[string]*ExitRelayInstance
+	runtimes   map[string]*ExitTunnelRuntime
 	mode       string
 	modeReason string
 }
 
-type ExitRelayInstance struct {
+type ExitTunnelRuntime struct {
 	ExitNodeID        string
 	ExitNodeVirtualIP string
-	AttachedClients   []ExitRelayClient
+	AttachedClients   []ExitTunnelClient
 	Phase             string
 	LastError         string
 }
@@ -76,11 +76,11 @@ func NewRelayManager(cfg *config.ServerConfig, store *Store, privateKey string) 
 			network:    platform.NewNetworkManager("linux"),
 			privateKey: privateKey,
 		},
-		exitPool: &ExitRelayPool{
-			cfg:       cfg,
-			store:     store,
-			instances: make(map[string]*ExitRelayInstance),
-			mode:      relayModeNormal,
+		exitTunnels: &ExitTunnelPool{
+			cfg:      cfg,
+			store:    store,
+			runtimes: make(map[string]*ExitTunnelRuntime),
+			mode:     relayModeNormal,
 		},
 	}, nil
 }
@@ -129,7 +129,7 @@ func (m *RelayManager) Close() error {
 	}
 	m.closed = true
 	closeErr := m.overlay.Close()
-	m.exitPool.ResetMode()
+	m.exitTunnels.ResetMode()
 	return closeErr
 }
 
@@ -137,10 +137,10 @@ func (m *RelayManager) Status() RelayStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return RelayStatus{
-		Mode:              m.exitPool.mode,
-		Reason:            m.exitPool.modeReason,
+		Mode:              m.exitTunnels.mode,
+		Reason:            m.exitTunnels.modeReason,
 		AppliedPeerCount:  len(m.overlay.appliedPeers),
-		ExitInstanceCount: m.exitPool.instanceCount(),
+		ExitInstanceCount: m.exitTunnels.runtimeCount(),
 		ForwardingManaged: m.overlay.forwardingManaged,
 	}
 }
@@ -197,7 +197,7 @@ func (m *RelayManager) hostedExitTunnelsLocked(nodeID string) ([]model.HostedExi
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, nil
 	}
-	plan, err := m.store.ExitRelayPlanByExitNode(nodeID)
+	plan, err := m.store.ExitTunnelPlanByExitNode(nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,8 +227,8 @@ func (m *RelayManager) hostedExitTunnelsLocked(nodeID string) ([]model.HostedExi
 
 func directExitTunnelSpec(clientNodeID, exitNodeID string) (string, string, string) {
 	key := clientNodeID + ":" + exitNodeID
-	ifName := formatRelayInstanceInterfaceName("ett", relayInstanceIDSuffix(key, 12))
-	hash := stableExitRelayHash(key)
+	ifName := formatExitTunnelInterfaceName("ett", exitTunnelIDSuffix(key, 12))
+	hash := stableExitTunnelHash(key)
 	third := byte((hash >> 8) % 256)
 	base := int((hash % 64) * 4)
 	if base > 252 {
@@ -249,18 +249,18 @@ func clientCIDRNetwork(cidr string) string {
 
 func (m *RelayManager) rollbackStartLocked(ctx context.Context) error {
 	firstErr := m.overlay.RollbackStart(ctx)
-	m.exitPool.ResetMode()
+	m.exitTunnels.ResetMode()
 	return firstErr
 }
 
 func (m *RelayManager) syncLocked(ctx context.Context) error {
-	if err := m.exitPool.Sync(ctx, m.overlay); err != nil {
+	if err := m.exitTunnels.Sync(ctx, m.overlay); err != nil {
 		return err
 	}
-	if m.exitPool.mode != relayModeNormal || m.exitPool.modeReason != "" {
+	if m.exitTunnels.mode != relayModeNormal || m.exitTunnels.modeReason != "" {
 		log.Printf("relay resumed normal mode: peers=%d", len(m.overlay.appliedPeers))
 	}
-	m.exitPool.setMode(relayModeNormal, "")
+	m.exitTunnels.setMode(relayModeNormal, "")
 	return nil
 }
 

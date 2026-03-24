@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func (i *ExitRelayInstance) PrepareRuntime() error {
+func (i *ExitTunnelRuntime) PrepareRuntime() error {
 	if i == nil {
 		return nil
 	}
@@ -18,7 +18,7 @@ func (i *ExitRelayInstance) PrepareRuntime() error {
 	return nil
 }
 
-func (i *ExitRelayInstance) CloseRuntime() error {
+func (i *ExitTunnelRuntime) CloseRuntime() error {
 	if i == nil {
 		return nil
 	}
@@ -28,11 +28,11 @@ func (i *ExitRelayInstance) CloseRuntime() error {
 	return nil
 }
 
-func relayInstanceInterfaceBase(exitNodeID string) string {
-	return formatRelayInstanceInterfaceName("etx", relayInstanceIDSuffix(exitNodeID, 8))
+func exitTunnelInterfaceBase(exitNodeID string) string {
+	return formatExitTunnelInterfaceName("etx", exitTunnelIDSuffix(exitNodeID, 8))
 }
 
-func formatRelayInstanceInterfaceName(prefix string, suffix any) string {
+func formatExitTunnelInterfaceName(prefix string, suffix any) string {
 	value := fmt.Sprintf("%s%s", prefix, suffix)
 	if len(value) <= 15 {
 		return value
@@ -40,7 +40,7 @@ func formatRelayInstanceInterfaceName(prefix string, suffix any) string {
 	return value[:15]
 }
 
-func relayInstanceIDSuffix(value string, maxLen int) string {
+func exitTunnelIDSuffix(value string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
@@ -53,7 +53,7 @@ func relayInstanceIDSuffix(value string, maxLen int) string {
 	}
 	clean := builder.String()
 	if clean == "" {
-		clean = fmt.Sprintf("%x", stableExitRelayHash(value))
+		clean = fmt.Sprintf("%x", stableExitTunnelHash(value))
 	}
 	if len(clean) <= maxLen {
 		return clean
@@ -61,7 +61,7 @@ func relayInstanceIDSuffix(value string, maxLen int) string {
 	return clean[:maxLen]
 }
 
-func stableExitRelayHash(value string) uint32 {
+func stableExitTunnelHash(value string) uint32 {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write([]byte(value))
 	return hasher.Sum32()
