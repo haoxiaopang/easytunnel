@@ -16,7 +16,7 @@ type RelayStatus struct {
 	Mode              string `json:"mode"`
 	Reason            string `json:"reason,omitempty"`
 	AppliedPeerCount  int    `json:"applied_peer_count"`
-	AppliedRouteCount int    `json:"applied_exit_route_count"`
+	ExitInstanceCount int    `json:"exit_instance_count"`
 	ForwardingManaged bool   `json:"forwarding_managed"`
 }
 

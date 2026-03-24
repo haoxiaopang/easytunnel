@@ -45,10 +45,6 @@ func (m *ExitRelayPool) setMode(mode, reason string) {
 	m.modeReason = reason
 }
 
-func (m *ExitRelayPool) appliedRouteCount() int {
-	return 0
-}
-
 func (m *ExitRelayPool) ResetMode() {
 	m.closeAllInstances()
 	m.mode = relayModeNormal
