@@ -4,8 +4,8 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"easytunnel/internal/wg"
+	"fmt"
 )
 
 func (m *ExitRelayPool) Sync(ctx context.Context, overlay *OverlayRelayManager) error {
