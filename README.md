@@ -365,13 +365,13 @@ go run ./cmd/easytunnel agent up -config client.yaml
 
 1. 直接使用已存在的 [bin/easytunnel](bin/easytunnel) 二进制
 2. 启动一个 `exit` 角色的 node-b
-3. 启动一个把 `preferred_exit_node` 指向 node-b 的 node-a
-4. 验证 node-a 已将出口节点选择同步到控制面
-5. 验证 node-a 的公网默认路由已切到 `selected-exit tunnel`
-6. 验证 node-a 到 relay 公网地址仍保留物理保底路由
+3. 启动两个把 `preferred_exit_node` 都指向 node-b 的 client：node-a 和 node-c
+4. 验证两个 client 都已将出口节点选择同步到控制面
+5. 验证两个 client 的公网默认路由都已切到各自的 `selected-exit tunnel`
+6. 验证两个 client 到 relay 公网地址仍保留物理保底路由
 7. 在独立的“公网模拟” namespace 中启动 HTTP 回显服务
-8. 验证 node-b 已开启 IPv4 forwarding，并按 `hosted_exit_tunnels` 写入对应的 FORWARD 和 NAT 规则
-9. 让 node-a 通过 selected-exit tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址已经变成 node-b 的公网侧地址
+8. 验证 node-b 已开启 IPv4 forwarding，并为两个 client 按 `hosted_exit_tunnels` 写入对应的 FORWARD 和 NAT 规则
+9. 让两个 client 通过各自的 selected-exit tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址都已经变成 node-b 的公网侧地址
 
 运行方式：
 
@@ -385,11 +385,11 @@ sudo bash scripts/exit-node-lab.sh
 sudo bash scripts/exit-node-lab.sh --keep
 ```
 
-注意：这个脚本现在验证的是“出口节点控制面选择 + 客户端默认路由切换 + exit 节点 forwarding/NAT + 真实 HTTP 出网路径”。
+注意：这个脚本现在验证的是“两个 client 共享一个 exit 节点时的控制面选择 + 客户端默认路由切换 + exit 节点 forwarding/NAT + 真实 HTTP 出网路径”。
 
 这里的“公网”仍然是单机实验里的独立 namespace，而不是真实互联网，因此它验证的是数据路径正确性，而不是第三方公网可达性或外部站点稳定性。
 
-当前还要注意一个实现边界：这个脚本只验证“单个被激活 exit 节点”的真实出网路径；多个不同 exit 节点同时被不同客户端选中的场景，已经由单独的多出口实验脚本覆盖。
+当前还要注意一个实现边界：这个脚本验证的是“多个 client 共享单个被激活 exit 节点”的真实出网路径；多个不同 exit 节点同时被不同客户端选中的场景，已经由单独的多出口实验脚本覆盖。
 
 仓库还提供一个多出口实验脚本：[scripts/multi-exit-lab.sh](scripts/multi-exit-lab.sh)
 

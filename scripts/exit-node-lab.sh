@@ -11,6 +11,7 @@ BRIDGE_ADDR=${BRIDGE_ADDR:-172.30.0.1/24}
 HOST_IP=${HOST_IP:-172.30.0.1}
 NS_A=${NS_A:-etexit-a}
 NS_B=${NS_B:-etexit-b}
+NS_C=${NS_C:-etexit-c}
 WAN_BRIDGE_NAME=${WAN_BRIDGE_NAME:-etexitwan0}
 WAN_BRIDGE_ADDR=${WAN_BRIDGE_ADDR:-198.19.0.1/24}
 WAN_GATEWAY_IP=${WAN_GATEWAY_IP:-198.19.0.1}
@@ -21,6 +22,8 @@ VETH_A_HOST=${VETH_A_HOST:-etxa-host}
 VETH_A_NS=${VETH_A_NS:-etxa-ns}
 VETH_B_HOST=${VETH_B_HOST:-etxb-host}
 VETH_B_NS=${VETH_B_NS:-etxb-ns}
+VETH_C_HOST=${VETH_C_HOST:-etxc-host}
+VETH_C_NS=${VETH_C_NS:-etxc-ns}
 VETH_B_WAN_HOST=${VETH_B_WAN_HOST:-etxbwan-host}
 VETH_B_WAN_NS=${VETH_B_WAN_NS:-etxbwan-ns}
 VETH_WAN_HOST=${VETH_WAN_HOST:-etwan-host}
@@ -36,6 +39,7 @@ KEEP_LAB=${KEEP_LAB:-0}
 SERVER_PID=""
 AGENT_A_PID=""
 AGENT_B_PID=""
+AGENT_C_PID=""
 WAN_HTTP_PID=""
 
 log() {
@@ -54,19 +58,21 @@ cleanup() {
 
   if [[ "$KEEP_LAB" == "1" ]]; then
     log "保留实验现场: $LAB_DIR"
-    log "保留的 namespace: $NS_A $NS_B $NS_WAN"
+    log "保留的 namespace: $NS_A $NS_B $NS_C $NS_WAN"
     log "保留的 bridge: $BRIDGE_NAME $WAN_BRIDGE_NAME"
-    log "手工清理命令: sudo ip netns del $NS_A; sudo ip netns del $NS_B; sudo ip netns del $NS_WAN; sudo ip link del $BRIDGE_NAME; sudo ip link del $WAN_BRIDGE_NAME; sudo rm -rf $LAB_DIR"
+    log "手工清理命令: sudo ip netns del $NS_A; sudo ip netns del $NS_B; sudo ip netns del $NS_C; sudo ip netns del $NS_WAN; sudo ip link del $BRIDGE_NAME; sudo ip link del $WAN_BRIDGE_NAME; sudo rm -rf $LAB_DIR"
     return
   fi
 
   if [[ -n "$AGENT_A_PID" ]]; then kill "$AGENT_A_PID" >/dev/null 2>&1; fi
   if [[ -n "$AGENT_B_PID" ]]; then kill "$AGENT_B_PID" >/dev/null 2>&1; fi
+  if [[ -n "$AGENT_C_PID" ]]; then kill "$AGENT_C_PID" >/dev/null 2>&1; fi
   if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" >/dev/null 2>&1; fi
   if [[ -n "$WAN_HTTP_PID" ]]; then kill "$WAN_HTTP_PID" >/dev/null 2>&1; fi
 
   ip netns del "$NS_A" >/dev/null 2>&1
   ip netns del "$NS_B" >/dev/null 2>&1
+  ip netns del "$NS_C" >/dev/null 2>&1
   ip netns del "$NS_WAN" >/dev/null 2>&1
   ip link del "$BRIDGE_NAME" >/dev/null 2>&1
   ip link del "$WAN_BRIDGE_NAME" >/dev/null 2>&1
@@ -126,6 +132,7 @@ relay_virtual_ip: "10.10.0.1"
 bootstrap_tokens:
   - "token-node-a"
   - "token-node-b"
+  - "token-node-c"
 heartbeat_interval: 5s
 heartbeat_timeout: 12s
 EOF
@@ -344,9 +351,11 @@ EOF
 log "清理旧实验资源"
 ip netns del "$NS_A" >/dev/null 2>&1 || true
 ip netns del "$NS_B" >/dev/null 2>&1 || true
+ip netns del "$NS_C" >/dev/null 2>&1 || true
 ip netns del "$NS_WAN" >/dev/null 2>&1 || true
 ip link del "$VETH_A_HOST" >/dev/null 2>&1 || true
 ip link del "$VETH_B_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_C_HOST" >/dev/null 2>&1 || true
 ip link del "$VETH_B_WAN_HOST" >/dev/null 2>&1 || true
 ip link del "$VETH_WAN_HOST" >/dev/null 2>&1 || true
 ip link del "$BRIDGE_NAME" >/dev/null 2>&1 || true
@@ -359,9 +368,10 @@ log "写入临时配置到 $LAB_DIR"
 write_server_config
 write_client_config "node-a" "token-node-a" "client" "node-b" "$LAB_DIR/client-a.yaml" "$LAB_DIR/node-a-state.json" "$LAB_DIR/node-a.key"
 write_client_config "node-b" "token-node-b" "exit" "" "$LAB_DIR/client-b.yaml" "$LAB_DIR/node-b-state.json" "$LAB_DIR/node-b.key"
+write_client_config "node-c" "token-node-c" "client" "node-b" "$LAB_DIR/client-c.yaml" "$LAB_DIR/node-c-state.json" "$LAB_DIR/node-c.key"
 write_wan_echo_server
 
-log "创建 host bridge、wan bridge 与三个 namespace"
+log "创建 host bridge、wan bridge 与四个 namespace"
 ip link add "$BRIDGE_NAME" type bridge
 ip addr add "$BRIDGE_ADDR" dev "$BRIDGE_NAME"
 ip link set "$BRIDGE_NAME" up
@@ -372,6 +382,7 @@ ip link set "$WAN_BRIDGE_NAME" up
 
 create_namespace "$NS_A" "$VETH_A_HOST" "$VETH_A_NS" "172.30.0.11/24"
 create_namespace "$NS_B" "$VETH_B_HOST" "$VETH_B_NS" "172.30.0.12/24"
+create_namespace "$NS_C" "$VETH_C_HOST" "$VETH_C_NS" "172.30.0.13/24"
 create_wan_namespace
 
 log "启动公网模拟 HTTP 服务"
@@ -418,26 +429,55 @@ NODE_A_IP=$(wait_for_file_value "$LAB_DIR/node-a-state.json" virtual_ip) || {
   exit 1
 }
 
-log "等待 overlay 建立: node-a=${NODE_A_IP}, node-b=${NODE_B_IP}"
-wait_for_config_version "$LAB_DIR/node-b-state.json" 4 || {
-  log "node-b 未在预期时间内应用配置 version=4"
+log "启动 client node-c，并将 node-b 作为 preferred_exit_node"
+ip netns exec "$NS_C" "$BIN_PATH" agent up -config "$LAB_DIR/client-c.yaml" >"$LAB_DIR/client-c.log" 2>&1 &
+AGENT_C_PID=$!
+
+NODE_C_ID=$(wait_for_file_value "$LAB_DIR/node-c-state.json" node_id) || {
+  log "node-c 未能写出 node_id"
   exit 1
 }
-wait_for_config_version "$LAB_DIR/node-a-state.json" 4 || {
-  log "node-a 未在预期时间内应用配置 version=4"
+NODE_C_IP=$(wait_for_file_value "$LAB_DIR/node-c-state.json" virtual_ip) || {
+  log "node-c 未能写出 virtual_ip"
+  exit 1
+}
+
+log "等待 overlay 建立: node-a=${NODE_A_IP}, node-b=${NODE_B_IP}, node-c=${NODE_C_IP}"
+wait_for_config_version "$LAB_DIR/node-b-state.json" 6 || {
+  log "node-b 未在预期时间内应用配置 version=6"
+  exit 1
+}
+wait_for_config_version "$LAB_DIR/node-a-state.json" 6 || {
+  log "node-a 未在预期时间内应用配置 version=6"
+  exit 1
+}
+wait_for_config_version "$LAB_DIR/node-c-state.json" 6 || {
+  log "node-c 未在预期时间内应用配置 version=6"
   exit 1
 }
 wait_for_ping "$NS_A" "10.10.0.1" || {
   log "node-a 无法 ping 通 relay 覆盖网地址"
   exit 1
 }
+wait_for_ping "$NS_C" "10.10.0.1" || {
+  log "node-c 无法 ping 通 relay 覆盖网地址"
+  exit 1
+}
 
-SELECTED_EXIT=$(wait_for_file_value "$LAB_DIR/node-a-state.json" selected_exit_node_id) || {
+SELECTED_EXIT_A=$(wait_for_file_value "$LAB_DIR/node-a-state.json" selected_exit_node_id) || {
   log "node-a 未能写出 selected_exit_node_id"
   exit 1
 }
-if [[ "$SELECTED_EXIT" != "$NODE_B_ID" ]]; then
-  log "selected_exit_node_id 与 node-b node_id 不匹配: got=${SELECTED_EXIT} want=${NODE_B_ID}"
+if [[ "$SELECTED_EXIT_A" != "$NODE_B_ID" ]]; then
+  log "node-a selected_exit_node_id 与 node-b node_id 不匹配: got=${SELECTED_EXIT_A} want=${NODE_B_ID}"
+  exit 1
+fi
+SELECTED_EXIT_C=$(wait_for_file_value "$LAB_DIR/node-c-state.json" selected_exit_node_id) || {
+  log "node-c 未能写出 selected_exit_node_id"
+  exit 1
+}
+if [[ "$SELECTED_EXIT_C" != "$NODE_B_ID" ]]; then
+  log "node-c selected_exit_node_id 与 node-b node_id 不匹配: got=${SELECTED_EXIT_C} want=${NODE_B_ID}"
   exit 1
 fi
 
@@ -445,20 +485,38 @@ NODE_A_EXIT_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-a-state.json" selected_
   log "node-a 未收到 selected_exit_tunnel.interface_name"
   exit 1
 }
-NODE_B_HOSTED_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-b-state.json" hosted_exit_tunnels interface_name) || {
-  log "node-b 未收到 hosted_exit_tunnels.interface_name"
+NODE_C_EXIT_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-c-state.json" selected_exit_tunnel interface_name) || {
+  log "node-c 未收到 selected_exit_tunnel.interface_name"
   exit 1
 }
 
-log "验证 node-a 的公网默认路由已经切到 selected-exit tunnel"
+log "验证两个 client 的公网默认路由已经都切到 selected-exit tunnel"
 wait_for_command_match "$NS_A" "ip route get 8.8.8.8" "dev ${NODE_A_EXIT_TUN_IF}" || {
   log "node-a 到公网地址的路由未切到 ${NODE_A_EXIT_TUN_IF}"
   exit 1
 }
+wait_for_command_match "$NS_C" "ip route get 8.8.8.8" "dev ${NODE_C_EXIT_TUN_IF}" || {
+  log "node-c 到公网地址的路由未切到 ${NODE_C_EXIT_TUN_IF}"
+  exit 1
+}
 
-log "验证 node-a 到 relay 公网地址仍保留物理路由"
+log "验证两个 client 到 relay 公网地址仍保留物理路由"
 wait_for_command_match "$NS_A" "ip route get ${HOST_IP}" "dev ${VETH_A_NS}|via ${HOST_IP}" || {
   log "node-a 到 relay 公网地址的物理保底路由不存在"
+  exit 1
+}
+wait_for_command_match "$NS_C" "ip route get ${HOST_IP}" "dev ${VETH_C_NS}|via ${HOST_IP}" || {
+  log "node-c 到 relay 公网地址的物理保底路由不存在"
+  exit 1
+}
+
+log "验证两个 client 到共享 exit 的 overlay 链路"
+wait_for_ping "$NS_A" "$NODE_B_IP" || {
+  log "node-a 无法 ping 通 node-b 的覆盖网地址 ${NODE_B_IP}"
+  exit 1
+}
+wait_for_ping "$NS_C" "$NODE_B_IP" || {
+  log "node-c 无法 ping 通 node-b 的覆盖网地址 ${NODE_B_IP}"
   exit 1
 }
 
@@ -468,21 +526,26 @@ wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" '^1$' || {
   exit 1
 }
 
-log "验证 node-b 已写入 hosted-exit tunnel 的 FORWARD 放行规则"
-wait_for_command_match "$NS_B" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_B_HOSTED_TUN_IF}" || {
+log "验证 node-b 已为两个 client 写入 hosted-exit tunnel 的 FORWARD 放行规则"
+wait_for_command_match "$NS_B" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_A_EXIT_TUN_IF}" || {
   ip netns exec "$NS_B" iptables -S FORWARD || true
-  log "node-b 未检测到 ${NODE_B_HOSTED_TUN_IF} 的 FORWARD 规则"
+  log "node-b 未检测到 ${NODE_A_EXIT_TUN_IF} 的 FORWARD 规则"
+  exit 1
+}
+wait_for_command_match "$NS_B" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_C_EXIT_TUN_IF}" || {
+  ip netns exec "$NS_B" iptables -S FORWARD || true
+  log "node-b 未检测到 ${NODE_C_EXIT_TUN_IF} 的 FORWARD 规则"
   exit 1
 }
 
 log "验证 node-b 已写入 NAT 规则"
 wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" -- "(SNAT --to-source ${NODE_B_WAN_IP}|MASQUERADE)" || {
   ip netns exec "$NS_B" iptables -t nat -S POSTROUTING || true
-  log "node-b 未检测到 hosted-exit tunnel NAT 规则"
+  log "node-b 未检测到共享出口 NAT 规则"
   exit 1
 }
 
-log "验证 node-a 通过 node-b 发起真实 HTTP 出网请求"
+log "验证两个 client 都能通过 node-b 发起真实 HTTP 出网请求"
 wait_for_http_response "$NS_A" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/" "${NODE_B_WAN_IP}" || {
   OBSERVED_SOURCE=$(fetch_http_response "$NS_A" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/")
   if [[ -z "$OBSERVED_SOURCE" ]]; then
@@ -491,13 +554,23 @@ wait_for_http_response "$NS_A" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/" "
   log "node-a 真实出网验证失败，期望源地址=${NODE_B_WAN_IP} 实际源地址=${OBSERVED_SOURCE}"
   exit 1
 }
+wait_for_http_response "$NS_C" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/" "${NODE_B_WAN_IP}" || {
+  OBSERVED_SOURCE=$(fetch_http_response "$NS_C" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/")
+  if [[ -z "$OBSERVED_SOURCE" ]]; then
+    OBSERVED_SOURCE="<empty>"
+  fi
+  log "node-c 真实出网验证失败，期望源地址=${NODE_B_WAN_IP} 实际源地址=${OBSERVED_SOURCE}"
+  exit 1
+}
 
-log "出口节点真实出网验证成功"
-log "node-a id=${NODE_A_ID} ip=${NODE_A_IP}"
+log "共享出口真实出网验证成功"
+log "node-a id=${NODE_A_ID} ip=${NODE_A_IP} exit=${NODE_B_ID} wan-egress=${NODE_B_WAN_IP}"
 log "node-b id=${NODE_B_ID} ip=${NODE_B_IP}"
+log "node-c id=${NODE_C_ID} ip=${NODE_C_IP} exit=${NODE_B_ID} wan-egress=${NODE_B_WAN_IP}"
 log "server log: $LAB_DIR/server.log"
 log "client-a log: $LAB_DIR/client-a.log"
 log "client-b log: $LAB_DIR/client-b.log"
+log "client-c log: $LAB_DIR/client-c.log"
 log "wan-http log: $LAB_DIR/wan-http.log"
 
 if [[ "$KEEP_LAB" == "1" ]]; then

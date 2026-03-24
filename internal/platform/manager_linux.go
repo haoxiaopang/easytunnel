@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -82,13 +83,21 @@ func (m *linuxManager) RemoveRoute(_ context.Context, route Route) error {
 
 func buildNetlinkRoute(route Route, linkIndex int) netlink.Route {
 	entry := netlink.Route{Dst: route.CIDR, LinkIndex: linkIndex, Gw: route.Gateway, Priority: route.Metric}
-	if route.CIDR != nil && route.Gateway != nil && route.CIDR.Contains(route.Gateway) {
+	if route.CIDR != nil && route.Gateway != nil && !isDefaultCIDR(route.CIDR) && route.CIDR.Contains(route.Gateway) {
 		entry.Gw = nil
 	}
 	if linkIndex > 0 && entry.Gw == nil {
 		entry.Scope = netlink.SCOPE_LINK
 	}
 	return entry
+}
+
+func isDefaultCIDR(cidr *net.IPNet) bool {
+	if cidr == nil {
+		return false
+	}
+	ones, bits := cidr.Mask.Size()
+	return ones == 0 && bits == 32
 }
 
 func (m *linuxManager) LookupRoute(_ context.Context, destination net.IP) (*RouteInfo, error) {
@@ -320,7 +329,7 @@ func removeManagedNATRules(cfg NATConfig) error {
 }
 
 func managedNATDeleteSpecs(cfg NATConfig) ([][]string, error) {
-	output, err := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").CombinedOutput()
+	output, err := runIPTables("-t", "nat", "-S", "POSTROUTING")
 	if err != nil {
 		return nil, fmt.Errorf("list nat rules: %w: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -384,12 +393,12 @@ func equalStringSlices(left, right []string) bool {
 func ensureIPTablesRule(table, chain string, ruleSpec []string) error {
 	checkArgs := []string{"-t", table, "-C", chain}
 	checkArgs = append(checkArgs, ruleSpec...)
-	if err := exec.Command("iptables", checkArgs...).Run(); err == nil {
+	if _, err := runIPTables(checkArgs...); err == nil {
 		return nil
 	}
 	addArgs := []string{"-t", table, "-A", chain}
 	addArgs = append(addArgs, ruleSpec...)
-	if output, err := exec.Command("iptables", addArgs...).CombinedOutput(); err != nil {
+	if output, err := runIPTables(addArgs...); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
@@ -398,12 +407,12 @@ func ensureIPTablesRule(table, chain string, ruleSpec []string) error {
 func deleteIPTablesRule(table, chain string, ruleSpec []string) error {
 	checkArgs := []string{"-t", table, "-C", chain}
 	checkArgs = append(checkArgs, ruleSpec...)
-	if err := exec.Command("iptables", checkArgs...).Run(); err != nil {
+	if _, err := runIPTables(checkArgs...); err != nil {
 		return nil
 	}
 	deleteArgs := []string{"-t", table, "-D", chain}
 	deleteArgs = append(deleteArgs, ruleSpec...)
-	if output, err := exec.Command("iptables", deleteArgs...).CombinedOutput(); err != nil {
+	if output, err := runIPTables(deleteArgs...); err != nil {
 		trimmed := strings.TrimSpace(string(output))
 		lowered := strings.ToLower(trimmed)
 		if trimmed == "" || strings.Contains(lowered, "no chain") || strings.Contains(lowered, "bad rule") {
@@ -412,6 +421,41 @@ func deleteIPTablesRule(table, chain string, ruleSpec []string) error {
 		return fmt.Errorf("%w: %s", err, trimmed)
 	}
 	return nil
+}
+
+func runIPTables(args ...string) ([]byte, error) {
+	binaryPath, err := resolveIPTablesBinary()
+	if err != nil {
+		return nil, err
+	}
+	return exec.Command(binaryPath, args...).CombinedOutput()
+}
+
+func resolveIPTablesBinary() (string, error) {
+	return resolveIPTablesBinaryFromCandidates([]string{
+		"iptables",
+		"iptables-nft",
+		"/usr/sbin/iptables",
+		"/usr/sbin/iptables-nft",
+		"/sbin/iptables",
+		"/sbin/iptables-nft",
+	})
+}
+
+func resolveIPTablesBinaryFromCandidates(candidates []string) (string, error) {
+	for _, candidate := range candidates {
+		if strings.Contains(candidate, string(filepath.Separator)) {
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate, nil
+			}
+			continue
+		}
+		resolved, err := exec.LookPath(candidate)
+		if err == nil {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("iptables compatible binary not found; install iptables or iptables-nft, or ensure /usr/sbin is in PATH")
 }
 
 func isLinkExists(err error) bool {
