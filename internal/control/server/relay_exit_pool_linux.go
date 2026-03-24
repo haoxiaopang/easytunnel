@@ -5,13 +5,7 @@ package server
 import (
 	"context"
 	"fmt"
-
 	"easytunnel/internal/wg"
-)
-
-const (
-	exitRelayPortMin = 21000
-	exitRelayPortMax = 21999
 )
 
 func (m *ExitRelayPool) Sync(ctx context.Context, overlay *OverlayRelayManager) error {
@@ -23,10 +17,8 @@ func (m *ExitRelayPool) Sync(ctx context.Context, overlay *OverlayRelayManager) 
 		return fmt.Errorf("load exit relay plans: %w", err)
 	}
 	m.syncInstances(plans)
-	if err := m.ensureActiveInstances(ctx); err != nil {
-		return err
-	}
 	if m.useSingleExitCompatibilityPath() {
+		m.closeAllInstances()
 		return m.syncSingleExitCompatibilityPath(ctx, overlay)
 	}
 	return m.syncExperimentalMultiExitPath(ctx, overlay)
@@ -37,7 +29,13 @@ func (m *ExitRelayPool) syncSingleExitCompatibilityPath(ctx context.Context, ove
 }
 
 func (m *ExitRelayPool) syncExperimentalMultiExitPath(ctx context.Context, overlay *OverlayRelayManager) error {
-	return m.syncRelayState(ctx, overlay, m.store.RelayPeers)
+	m.closeAllInstances()
+	peers, err := m.store.RelayBasePeers()
+	if err != nil {
+		return fmt.Errorf("load relay peers: %w", err)
+	}
+	m.markInstancesReady()
+	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), nil)
 }
 
 func (m *ExitRelayPool) syncRelayState(ctx context.Context, overlay *OverlayRelayManager, loadPeers func() ([]RelayPeer, error)) error {
@@ -94,10 +92,15 @@ func (m *ExitRelayPool) setMode(mode, reason string) {
 	m.modeReason = reason
 }
 
+func (m *ExitRelayPool) appliedRouteCount() int {
+	return len(m.appliedExitRoutes)
+}
+
 func (m *ExitRelayPool) ResetMode() {
 	m.closeAllInstances()
 	m.mode = relayModeNormal
 	m.modeReason = ""
+	m.appliedExitRoutes = nil
 	m.instances = make(map[string]*ExitRelayInstance)
 }
 
@@ -109,8 +112,6 @@ func (m *ExitRelayPool) syncInstances(plans []ExitRelayPlan) {
 	if m.instances == nil {
 		m.instances = make(map[string]*ExitRelayInstance)
 	}
-	allocatedInterfaces := make(map[string]string, len(plans))
-	allocatedPorts := make(map[int]string, len(plans))
 	desired := make(map[string]struct{}, len(plans))
 	for _, plan := range plans {
 		desired[plan.ExitNodeID] = struct{}{}
@@ -119,11 +120,8 @@ func (m *ExitRelayPool) syncInstances(plans []ExitRelayPlan) {
 			instance = &ExitRelayInstance{ExitNodeID: plan.ExitNodeID, Phase: "planned"}
 			m.instances[plan.ExitNodeID] = instance
 		}
-		instance.ExitNodeName = plan.ExitNodeName
 		instance.ExitNodeVirtualIP = plan.ExitNodeVirtualIP
-		instance.ExitNodePublicKey = plan.ExitNodePublicKey
 		instance.AttachedClients = cloneExitRelayClients(plan.AttachedClients)
-		m.assignRuntimeResources(instance, allocatedInterfaces, allocatedPorts)
 		if err := instance.PrepareRuntime(); err != nil {
 			instance.Phase = "error"
 			instance.LastError = err.Error()
@@ -145,44 +143,6 @@ func (m *ExitRelayPool) syncInstances(plans []ExitRelayPlan) {
 	}
 }
 
-func (m *ExitRelayPool) ensureActiveInstances(ctx context.Context) error {
-	for _, instance := range m.instances {
-		if instance == nil {
-			continue
-		}
-		if err := instance.EnsureDevice(ctx); err != nil {
-			instance.Phase = "error"
-			instance.LastError = err.Error()
-			return fmt.Errorf("bring up exit relay instance %s: %w", instance.ExitNodeID, err)
-		}
-		instance.Phase = "device-ready"
-		instance.LastError = ""
-	}
-	return nil
-}
-
-func (m *ExitRelayPool) assignRuntimeResources(instance *ExitRelayInstance, allocatedInterfaces map[string]string, allocatedPorts map[int]string) {
-	if instance == nil {
-		return
-	}
-	if instance.InterfaceName != "" {
-		allocatedInterfaces[instance.InterfaceName] = instance.ExitNodeID
-	} else {
-		instance.InterfaceName = m.allocateInterfaceName(instance.ExitNodeID, allocatedInterfaces)
-	}
-	if instance.ListenPort >= exitRelayPortMin && instance.ListenPort <= exitRelayPortMax {
-		allocatedPorts[instance.ListenPort] = instance.ExitNodeID
-	} else {
-		instance.ListenPort = m.allocateListenPort(instance.ExitNodeID, allocatedPorts)
-	}
-	if instance.PrivateKeyPath == "" {
-		instance.PrivateKeyPath = exitRelayPrivateKeyPath(m.cfg.RelayPrivateKeyPath, instance.ExitNodeID)
-	}
-	if instance.AppliedPeers == nil {
-		instance.AppliedPeers = nil
-	}
-}
-
 func (m *ExitRelayPool) allocateInterfaceName(exitNodeID string, allocated map[string]string) string {
 	base := relayInstanceInterfaceBase(exitNodeID)
 	for suffix := 0; suffix < 100; suffix++ {
@@ -199,20 +159,6 @@ func (m *ExitRelayPool) allocateInterfaceName(exitNodeID string, allocated map[s
 	fallback := formatRelayInstanceInterfaceName("etxrelay", int(stableExitRelayHash(exitNodeID)%100))
 	allocated[fallback] = exitNodeID
 	return fallback
-}
-
-func (m *ExitRelayPool) allocateListenPort(exitNodeID string, allocated map[int]string) int {
-	span := exitRelayPortMax - exitRelayPortMin + 1
-	start := int(stableExitRelayHash(exitNodeID) % uint32(span))
-	for offset := 0; offset < span; offset++ {
-		candidate := exitRelayPortMin + ((start + offset) % span)
-		owner, exists := allocated[candidate]
-		if !exists || owner == exitNodeID {
-			allocated[candidate] = exitNodeID
-			return candidate
-		}
-	}
-	return 0
 }
 
 func (m *ExitRelayPool) markAllInstancesError(message string) {
@@ -240,9 +186,7 @@ func (m *ExitRelayPool) markInstancesReady() {
 		if instance.Phase == "error" {
 			continue
 		}
-		if instance.Device != nil {
-			instance.Phase = "device-ready"
-		} else {
+		if instance.Phase == "" || instance.Phase == "planned" {
 			instance.Phase = "runtime-prepared"
 		}
 		instance.LastError = ""
@@ -286,6 +230,9 @@ func (m *ExitRelayPool) rollbackSync(overlay *OverlayRelayManager, previousPeers
 	overlay.appliedPeers = clonePeerConfigs(previousPeers)
 	if err := overlay.setRelayAddress(context.Background()); err != nil {
 		return fmt.Errorf("restore relay address: %w", err)
+	}
+	if err := m.ClearManagedExitRoutes(); err != nil {
+		return fmt.Errorf("clear relay routes before restore: %w", err)
 	}
 	if err := m.restoreExitRoutes(overlay, previousExitRoutes); err != nil {
 		return fmt.Errorf("restore relay exit routes: %w", err)

@@ -223,6 +223,58 @@ func (m *linuxManager) RemoveNAT(_ context.Context, cfg NATConfig) error {
 	return nil
 }
 
+func (m *linuxManager) EnsureIPTunnel(_ context.Context, cfg IPTunnelConfig) error {
+	if strings.TrimSpace(cfg.Name) == "" {
+		return fmt.Errorf("ip tunnel name is required")
+	}
+	if cfg.Local == nil || cfg.Remote == nil {
+		return fmt.Errorf("ip tunnel local and remote addresses are required")
+	}
+	link, err := netlink.LinkByName(cfg.Name)
+	if err != nil {
+		tunnel := &netlink.Iptun{
+			LinkAttrs: netlink.LinkAttrs{Name: cfg.Name},
+			Local:     cfg.Local,
+			Remote:    cfg.Remote,
+		}
+		if addErr := netlink.LinkAdd(tunnel); addErr != nil && !isLinkExists(addErr) {
+			return fmt.Errorf("create ip tunnel %q: %w", cfg.Name, addErr)
+		}
+		link, err = netlink.LinkByName(cfg.Name)
+		if err != nil {
+			return fmt.Errorf("lookup ip tunnel %q: %w", cfg.Name, err)
+		}
+	}
+	if cfg.AddressCIDR != nil {
+		addrNet := &net.IPNet{IP: append(net.IP(nil), cfg.AddressCIDR.IP...), Mask: cfg.AddressCIDR.Mask}
+		addr := &netlink.Addr{IPNet: addrNet}
+		if err := netlink.AddrReplace(link, addr); err != nil {
+			return fmt.Errorf("assign ip tunnel address on %q: %w", cfg.Name, err)
+		}
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		return fmt.Errorf("set ip tunnel %q up: %w", cfg.Name, err)
+	}
+	return nil
+}
+
+func (m *linuxManager) RemoveIPTunnel(_ context.Context, ifName string) error {
+	if strings.TrimSpace(ifName) == "" {
+		return nil
+	}
+	link, err := netlink.LinkByName(ifName)
+	if err != nil {
+		if isLinkNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("lookup ip tunnel %q: %w", ifName, err)
+	}
+	if err := netlink.LinkDel(link); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such device") {
+		return fmt.Errorf("delete ip tunnel %q: %w", ifName, err)
+	}
+	return nil
+}
+
 func natRuleSpec(cfg NATConfig) ([]string, error) {
 	base := []string{"-s", cfg.SourceCIDR.String(), "-o", cfg.Outbound}
 	switch cfg.Mode {
@@ -360,6 +412,14 @@ func deleteIPTablesRule(table, chain string, ruleSpec []string) error {
 		return fmt.Errorf("%w: %s", err, trimmed)
 	}
 	return nil
+}
+
+func isLinkExists(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "file exists") || strings.Contains(message, "object already exists")
 }
 
 func (m *linuxManager) Close() error {

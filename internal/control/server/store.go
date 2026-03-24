@@ -292,11 +292,20 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 	if err != nil {
 		return nil, false, err
 	}
+	plans, err := s.ExitRelayPlans()
+	if err != nil {
+		return nil, false, err
+	}
+	useDirectExitTunnel := len(plans) > 1
 	routes := []model.RouteSpec{{CIDR: s.cfg.NetworkCIDR, Via: "relay"}}
 	if enabled && selectedExit != "" {
+		defaultVia := "relay"
+		if useDirectExitTunnel {
+			defaultVia = "selected-exit"
+		}
 		routes = append(routes,
 			model.RouteSpec{CIDR: hostCIDRFromEndpoint(s.cfg.RelayEndpoint), Via: "physical", KeepAlive: true},
-			model.RouteSpec{CIDR: "0.0.0.0/0", Via: "relay"},
+			model.RouteSpec{CIDR: "0.0.0.0/0", Via: defaultVia},
 		)
 	}
 	overlayWGConfig := s.buildConfigWireGuardConfig(routes)
@@ -313,16 +322,16 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 			PublicKey: s.cfg.RelayPublicKey,
 			VirtualIP: s.cfg.RelayVirtualIP,
 		},
-		Peers:                  peers,
-		OverlayWireGuard:       overlayWGConfig,
-		SelectedExitAttachment: nil,
-		HostedExitAttachments:  nil,
-		WireGuard:              overlayWGConfig,
-		WireGuardPeers:         wgPeers,
-		ExitNodes:              exitNodes,
-		SelectedExitNodeID:     selectedExit,
-		Routes:                 routes,
-		DNSMode:                "local",
+		Peers:              peers,
+		OverlayWireGuard:   overlayWGConfig,
+		SelectedExitTunnel: nil,
+		HostedExitTunnels:  nil,
+		WireGuard:          overlayWGConfig,
+		WireGuardPeers:     wgPeers,
+		ExitNodes:          exitNodes,
+		SelectedExitNodeID: selectedExit,
+		Routes:             routes,
+		DNSMode:            "local",
 	}, true, nil
 }
 

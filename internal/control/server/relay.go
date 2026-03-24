@@ -61,17 +61,8 @@ type ExitRelayPool struct {
 
 type ExitRelayInstance struct {
 	ExitNodeID        string
-	ExitNodeName      string
 	ExitNodeVirtualIP string
-	ExitNodePublicKey string
 	AttachedClients   []ExitRelayClient
-	InterfaceName     string
-	ListenPort        int
-	PrivateKeyPath    string
-	PrivateKey        string
-	PublicKey         string
-	Device            *wg.Device
-	AppliedPeers      []wg.PeerConfig
 	Phase             string
 	LastError         string
 }
@@ -164,7 +155,7 @@ func (m *RelayManager) Status() RelayStatus {
 		Mode:              m.exitPool.mode,
 		Reason:            m.exitPool.modeReason,
 		AppliedPeerCount:  len(m.overlay.appliedPeers),
-		AppliedRouteCount: len(m.exitPool.appliedExitRoutes),
+		AppliedRouteCount: m.exitPool.appliedRouteCount(),
 		ExitInstanceCount: m.exitPool.instanceCount(),
 		ForwardingManaged: m.overlay.forwardingManaged,
 	}
@@ -176,25 +167,25 @@ func (m *RelayManager) EnrichConfigSnapshot(nodeID string, snapshot *model.Confi
 	if snapshot == nil {
 		return nil
 	}
+	snapshot.SelectedExitTunnel = nil
+	snapshot.HostedExitTunnels = nil
 	if m.exitPool.useSingleExitCompatibilityPath() {
-		snapshot.SelectedExitAttachment = nil
-		snapshot.HostedExitAttachments = nil
 		return nil
 	}
-	attachment, err := m.selectedExitAttachmentLocked(nodeID)
+	selectedTunnel, err := m.selectedExitTunnelLocked(nodeID)
 	if err != nil {
 		return err
 	}
-	snapshot.SelectedExitAttachment = attachment
-	hosted, err := m.hostedExitAttachmentsLocked(snapshot.Self.ID)
+	snapshot.SelectedExitTunnel = selectedTunnel
+	hostedTunnels, err := m.hostedExitTunnelsLocked(snapshot.Self.ID)
 	if err != nil {
 		return err
 	}
-	snapshot.HostedExitAttachments = hosted
+	snapshot.HostedExitTunnels = hostedTunnels
 	return nil
 }
 
-func (m *RelayManager) selectedExitAttachmentLocked(nodeID string) (*model.ExitRelayAttachment, error) {
+func (m *RelayManager) selectedExitTunnelLocked(nodeID string) (*model.SelectedExitTunnel, error) {
 	if m.exitPool.useSingleExitCompatibilityPath() {
 		return nil, nil
 	}
@@ -205,53 +196,80 @@ func (m *RelayManager) selectedExitAttachmentLocked(nodeID string) (*model.ExitR
 	if !enabled || strings.TrimSpace(selectedExitNodeID) == "" {
 		return nil, nil
 	}
-	instance, ok := m.exitPool.instances[selectedExitNodeID]
-	if !ok || instance == nil || instance.Device == nil || instance.PublicKey == "" || instance.ListenPort == 0 {
-		return nil, nil
-	}
-	endpoint, err := replaceEndpointPort(m.cfg.RelayEndpoint, instance.ListenPort)
+	exitNode, err := m.store.getNode(selectedExitNodeID)
 	if err != nil {
 		return nil, err
 	}
-	return &model.ExitRelayAttachment{
-		TunnelID:            instance.ExitNodeID,
-		ExitNodeID:          instance.ExitNodeID,
-		RelayEndpoint:       endpoint,
-		RelayPublicKey:      instance.PublicKey,
-		AllowedIPs:          []string{"0.0.0.0/1", "128.0.0.0/1"},
-		PersistentKeepalive: 25,
+	if exitNode == nil || strings.TrimSpace(exitNode.VirtualIP) == "" {
+		return nil, nil
+	}
+	interfaceName, clientCIDR, exitCIDR := directExitTunnelSpec(nodeID, selectedExitNodeID)
+	return &model.SelectedExitTunnel{
+		TunnelID:        selectedExitNodeID,
+		ExitNodeID:      selectedExitNodeID,
+		InterfaceName:   interfaceName,
+		PeerVirtualIP:   exitNode.VirtualIP,
+		LocalTunnelCIDR: clientCIDR,
+		PeerTunnelCIDR:  exitCIDR,
+		RouteCIDRs:      []string{"0.0.0.0/0"},
 	}, nil
 }
 
-func (m *RelayManager) hostedExitAttachmentsLocked(nodeID string) ([]model.HostedExitRelayAttachment, error) {
+func (m *RelayManager) hostedExitTunnelsLocked(nodeID string) ([]model.HostedExitTunnel, error) {
 	if m.exitPool.useSingleExitCompatibilityPath() {
 		return nil, nil
 	}
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, nil
 	}
-	instance, ok := m.exitPool.instances[nodeID]
-	if !ok || instance == nil || instance.Device == nil || instance.PublicKey == "" || instance.ListenPort == 0 {
-		return nil, nil
-	}
-	endpoint, err := replaceEndpointPort(m.cfg.RelayEndpoint, instance.ListenPort)
+	plan, err := m.store.ExitRelayPlanByExitNode(nodeID)
 	if err != nil {
 		return nil, err
 	}
-	allowedIPs := make([]string, 0, len(instance.AttachedClients))
-	for _, client := range instance.AttachedClients {
-		if strings.TrimSpace(client.VirtualIP) == "" {
+	if plan == nil || len(plan.AttachedClients) == 0 {
+		return nil, nil
+	}
+	tunnels := make([]model.HostedExitTunnel, 0, len(plan.AttachedClients))
+	for _, client := range plan.AttachedClients {
+		if strings.TrimSpace(client.NodeID) == "" || strings.TrimSpace(client.VirtualIP) == "" {
 			continue
 		}
-		allowedIPs = append(allowedIPs, client.VirtualIP+"/32")
+		interfaceName, clientCIDR, exitCIDR := directExitTunnelSpec(client.NodeID, nodeID)
+		tunnels = append(tunnels, model.HostedExitTunnel{
+			TunnelID:        client.NodeID,
+			InterfaceName:   interfaceName,
+			PeerVirtualIP:   client.VirtualIP,
+			LocalTunnelCIDR: exitCIDR,
+			PeerTunnelCIDR:  clientCIDR,
+			ClientCIDRs:     []string{clientCIDRNetwork(clientCIDR)},
+		})
 	}
-	return []model.HostedExitRelayAttachment{{
-		TunnelID:            instance.ExitNodeID,
-		RelayEndpoint:       endpoint,
-		RelayPublicKey:      instance.PublicKey,
-		AllowedIPs:          allowedIPs,
-		PersistentKeepalive: 25,
-	}}, nil
+	if len(tunnels) == 0 {
+		return nil, nil
+	}
+	return tunnels, nil
+}
+
+func directExitTunnelSpec(clientNodeID, exitNodeID string) (string, string, string) {
+	key := clientNodeID + ":" + exitNodeID
+	ifName := formatRelayInstanceInterfaceName("ett", relayInstanceIDSuffix(key, 12))
+	hash := stableExitRelayHash(key)
+	third := byte((hash >> 8) % 256)
+	base := int((hash % 64) * 4)
+	if base > 252 {
+		base = 252
+	}
+	clientIP := net.IPv4(100, 96, third, byte(base+1)).String()
+	exitIP := net.IPv4(100, 96, third, byte(base+2)).String()
+	return ifName, clientIP + "/30", exitIP + "/30"
+}
+
+func clientCIDRNetwork(cidr string) string {
+	_, network, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil || network == nil {
+		return cidr
+	}
+	return network.String()
 }
 
 func (m *RelayManager) rollbackStartLocked(ctx context.Context) error {
@@ -271,7 +289,7 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 		return err
 	}
 	if m.exitPool.mode != relayModeNormal || m.exitPool.modeReason != "" {
-		log.Printf("relay resumed normal mode: peers=%d exit-routes=%d", len(m.overlay.appliedPeers), len(m.exitPool.appliedExitRoutes))
+		log.Printf("relay resumed normal mode: peers=%d exit-routes=%d", len(m.overlay.appliedPeers), m.exitPool.appliedRouteCount())
 	}
 	m.exitPool.setMode(relayModeNormal, "")
 	return nil

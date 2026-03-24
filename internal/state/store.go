@@ -7,17 +7,20 @@ import (
 	"path/filepath"
 	"sync"
 
+	"easytunnel/internal/model"
 	"easytunnel/internal/route"
 )
 
 type LocalState struct {
-	NodeID                   string                   `json:"node_id"`
-	AuthToken                string                   `json:"auth_token"`
-	VirtualIP                string                   `json:"virtual_ip"`
-	LastAppliedConfigVersion int64                    `json:"last_applied_config_version"`
-	SelectedExitNodeID       string                   `json:"selected_exit_node_id,omitempty"`
-	PrivateKeyPath           string                   `json:"private_key_path,omitempty"`
-	RouteSnapshot            *route.PersistedSnapshot `json:"route_snapshot,omitempty"`
+	NodeID                    string                   `json:"node_id"`
+	AuthToken                 string                   `json:"auth_token"`
+	VirtualIP                 string                   `json:"virtual_ip"`
+	LastReceivedConfigVersion int64                    `json:"last_received_config_version,omitempty"`
+	LastAppliedConfigVersion  int64                    `json:"last_applied_config_version"`
+	SelectedExitNodeID        string                   `json:"selected_exit_node_id,omitempty"`
+	PrivateKeyPath            string                   `json:"private_key_path,omitempty"`
+	LastReceivedConfig        *model.ConfigResponse    `json:"last_received_config,omitempty"`
+	RouteSnapshot             *route.PersistedSnapshot `json:"route_snapshot,omitempty"`
 }
 
 type Store struct {

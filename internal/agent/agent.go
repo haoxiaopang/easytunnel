@@ -33,18 +33,19 @@ const (
 )
 
 type Runner struct {
-	cfg               *config.ClientConfig
-	store             *state.Store
-	client            *controlclient.Client
-	network           platform.NetworkManager
-	routes            *route.Manager
-	wgDevice          *wg.Device
-	state             State
-	lastConf          *model.ConfigResponse
-	tunnelReady       bool
-	forwardRuleConfig *platform.ForwardRuleConfig
-	natConfig         *platform.NATConfig
-	forwardingManaged bool
+	cfg                *config.ClientConfig
+	store              *state.Store
+	client             *controlclient.Client
+	network            platform.NetworkManager
+	routes             *route.Manager
+	wgDevice           *wg.Device
+	state              State
+	lastConf           *model.ConfigResponse
+	tunnelReady        bool
+	forwardRuleConfigs []platform.ForwardRuleConfig
+	exitTunnelConfigs  []platform.IPTunnelConfig
+	natConfigs         []platform.NATConfig
+	forwardingManaged  bool
 }
 
 func New(cfg *config.ClientConfig) *Runner {
@@ -151,6 +152,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		r.lastConf = configResp
+		if err := persistReceivedConfig(r.store, localState, configResp); err != nil {
+			return err
+		}
 		if err := r.applyConfig(ctx, privateKey, configResp); err != nil {
 			r.tunnelReady = false
 			log.Printf("apply initial config failed: %v", err)
@@ -203,6 +207,9 @@ func (r *Runner) Run(ctx context.Context) error {
 						continue
 					}
 					r.lastConf = cfgResp
+					if err := persistReceivedConfig(r.store, localState, cfgResp); err != nil {
+						return err
+					}
 					if err := r.applyConfig(ctx, privateKey, cfgResp); err != nil {
 						r.tunnelReady = false
 						log.Printf("apply config failed: %v", err)
@@ -227,12 +234,26 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
+func persistReceivedConfig(store *state.Store, localState *state.LocalState, cfgResp *model.ConfigResponse) error {
+	if store == nil || localState == nil || cfgResp == nil {
+		return nil
+	}
+	localState.LastReceivedConfigVersion = cfgResp.Version
+	localState.LastReceivedConfig = cfgResp
+	return store.Save(localState)
+}
+
 func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *model.ConfigResponse) error {
 	if cfgResp == nil {
 		return nil
 	}
 	previousRouteSnapshot := r.routes.Snapshot()
-	previousExitState := exitServiceSnapshot{forwardRuleConfig: cloneForwardRuleConfig(r.forwardRuleConfig), natConfig: cloneNATConfig(r.natConfig), forwardingManaged: r.forwardingManaged}
+	previousExitState := exitServiceSnapshot{
+		forwardRuleConfigs: cloneForwardRuleConfigs(r.forwardRuleConfigs),
+		exitTunnelConfigs:  cloneIPTunnelConfigs(r.exitTunnelConfigs),
+		natConfigs:         cloneNATConfigs(r.natConfigs),
+		forwardingManaged:  r.forwardingManaged,
+	}
 	wgCfg, ok := wireGuardConfigFromControl(privateKey, cfgResp)
 	if !ok {
 		log.Printf("wireguard peer config is empty, skip dataplane apply and stay in control-plane-only mode")
@@ -259,6 +280,14 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 	if err := r.network.SetInterfaceAddress(ctx, wgCfg.InterfaceName, vpnIP, 24); err != nil {
 		return err
 	}
+	selectedTunnelConfigs, selectedExitIfName, selectedExitGateway, err := selectedExitTunnelConfigsFromConfig(cfgResp)
+	if err != nil {
+		return err
+	}
+	if err := r.applySelectedExitTunnels(ctx, selectedTunnelConfigs); err != nil {
+		return err
+	}
+	r.routes.SetExitRoute(selectedExitIfName, selectedExitGateway)
 	if err := r.routes.Apply(ctx, cfgResp.Routes); err != nil {
 		return err
 	}
@@ -310,7 +339,7 @@ func resolvePreferredExitNode(exitNodes []model.PeerInfo, preferred string) stri
 
 func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.ConfigResponse) error {
 	if cfgResp == nil || cfgResp.Self.Role != model.RoleExitNode {
-		return r.teardownExitServices(ctx)
+		return nil
 	}
 	overlayCIDR := overlayCIDRFromRoutes(cfgResp.Routes)
 	if overlayCIDR == nil {
@@ -323,6 +352,13 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if routeInfo == nil || routeInfo.Interface == "" {
 		return nil
 	}
+	if err := r.teardownExitServices(ctx); err != nil {
+		return err
+	}
+	tunnelConfigs, forwardingRules, natConfigs, err := exitTunnelConfigsFromConfig(cfgResp, routeInfo)
+	if err != nil {
+		return err
+	}
 	forwardingEnabled, err := r.network.ForwardingEnabled(ctx)
 	if err != nil {
 		return err
@@ -333,35 +369,65 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		}
 		r.forwardingManaged = true
 	}
-	forwardCfg := &platform.ForwardRuleConfig{Enabled: true, Inbound: tunnelInterfaceName(cfgResp), Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
-	if err := r.network.ApplyForwardRules(ctx, *forwardCfg); err != nil {
-		return err
+	if len(tunnelConfigs) == 0 {
+		forwardCfg := platform.ForwardRuleConfig{Enabled: true, Inbound: tunnelInterfaceName(cfgResp), Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
+		if err := r.network.ApplyForwardRules(ctx, forwardCfg); err != nil {
+			return err
+		}
+		r.forwardRuleConfigs = append(r.forwardRuleConfigs, forwardCfg)
+		natCfg := buildExitNATConfig(routeInfo, overlayCIDR)
+		if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
+			return err
+		}
+		r.natConfigs = append(r.natConfigs, *natCfg)
+		return nil
 	}
-	r.forwardRuleConfig = forwardCfg
-	natCfg := buildExitNATConfig(routeInfo, overlayCIDR)
-	if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
-		return err
+	for _, tunnelCfg := range tunnelConfigs {
+		if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil {
+			return err
+		}
 	}
-	r.natConfig = natCfg
+	r.forwardRuleConfigs = make([]platform.ForwardRuleConfig, 0, len(forwardingRules))
+	for _, forwardCfg := range forwardingRules {
+		if err := r.network.ApplyForwardRules(ctx, forwardCfg); err != nil {
+			return err
+		}
+		r.forwardRuleConfigs = append(r.forwardRuleConfigs, forwardCfg)
+	}
+	r.exitTunnelConfigs = cloneIPTunnelConfigs(tunnelConfigs)
+	r.natConfigs = make([]platform.NATConfig, 0, len(natConfigs))
+	for _, natCfg := range natConfigs {
+		if err := r.network.ApplyNAT(ctx, natCfg); err != nil {
+			return err
+		}
+		r.natConfigs = append(r.natConfigs, natCfg)
+	}
 	return nil
 }
 
 func (r *Runner) teardownExitServices(ctx context.Context) error {
 	var firstErr error
-	if r.natConfig != nil {
-		removeErr := r.network.RemoveNAT(ctx, *r.natConfig)
-		if removeErr != nil {
-			firstErr = removeErr
-		}
-		r.natConfig = nil
-	}
-	if r.forwardRuleConfig != nil {
-		removeErr := r.network.RemoveForwardRules(ctx, *r.forwardRuleConfig)
+	for index := len(r.natConfigs) - 1; index >= 0; index-- {
+		removeErr := r.network.RemoveNAT(ctx, r.natConfigs[index])
 		if removeErr != nil && firstErr == nil {
 			firstErr = removeErr
 		}
-		r.forwardRuleConfig = nil
 	}
+	r.natConfigs = nil
+	for index := len(r.forwardRuleConfigs) - 1; index >= 0; index-- {
+		removeErr := r.network.RemoveForwardRules(ctx, r.forwardRuleConfigs[index])
+		if removeErr != nil && firstErr == nil {
+			firstErr = removeErr
+		}
+	}
+	r.forwardRuleConfigs = nil
+	for index := len(r.exitTunnelConfigs) - 1; index >= 0; index-- {
+		removeErr := r.network.RemoveIPTunnel(ctx, r.exitTunnelConfigs[index].Name)
+		if removeErr != nil && firstErr == nil {
+			firstErr = removeErr
+		}
+	}
+	r.exitTunnelConfigs = nil
 	if r.forwardingManaged {
 		if err := r.network.DisableForwarding(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -372,37 +438,68 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 }
 
 type exitServiceSnapshot struct {
-	forwardRuleConfig *platform.ForwardRuleConfig
-	natConfig         *platform.NATConfig
-	forwardingManaged bool
+	forwardRuleConfigs []platform.ForwardRuleConfig
+	exitTunnelConfigs  []platform.IPTunnelConfig
+	natConfigs         []platform.NATConfig
+	forwardingManaged  bool
 }
 
-func cloneForwardRuleConfig(cfg *platform.ForwardRuleConfig) *platform.ForwardRuleConfig {
-	if cfg == nil {
+func cloneForwardRuleConfigs(configs []platform.ForwardRuleConfig) []platform.ForwardRuleConfig {
+	if len(configs) == 0 {
 		return nil
 	}
-	cloned := &platform.ForwardRuleConfig{Enabled: cfg.Enabled, Inbound: cfg.Inbound, Outbound: cfg.Outbound}
-	if cfg.SourceCIDR != nil {
-		cidrCopy := *cfg.SourceCIDR
-		cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
-		cloned.SourceCIDR = &cidrCopy
+	cloned := make([]platform.ForwardRuleConfig, 0, len(configs))
+	for _, cfg := range configs {
+		copyCfg := platform.ForwardRuleConfig{Enabled: cfg.Enabled, Inbound: cfg.Inbound, Outbound: cfg.Outbound}
+		if cfg.SourceCIDR != nil {
+			cidrCopy := *cfg.SourceCIDR
+			cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
+			copyCfg.SourceCIDR = &cidrCopy
+		}
+		cloned = append(cloned, copyCfg)
 	}
 	return cloned
 }
 
-func cloneNATConfig(cfg *platform.NATConfig) *platform.NATConfig {
-	if cfg == nil {
+func cloneIPTunnelConfigs(configs []platform.IPTunnelConfig) []platform.IPTunnelConfig {
+	if len(configs) == 0 {
 		return nil
 	}
-	cloned := &platform.NATConfig{Enabled: cfg.Enabled, Outbound: cfg.Outbound}
-	cloned.Mode = cfg.Mode
-	if cfg.SourceCIDR != nil {
-		cidrCopy := *cfg.SourceCIDR
-		cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
-		cloned.SourceCIDR = &cidrCopy
+	cloned := make([]platform.IPTunnelConfig, 0, len(configs))
+	for _, cfg := range configs {
+		copyCfg := platform.IPTunnelConfig{Name: cfg.Name}
+		if cfg.Local != nil {
+			copyCfg.Local = append(net.IP(nil), cfg.Local...)
+		}
+		if cfg.Remote != nil {
+			copyCfg.Remote = append(net.IP(nil), cfg.Remote...)
+		}
+		if cfg.AddressCIDR != nil {
+			cidrCopy := *cfg.AddressCIDR
+			cidrCopy.IP = append(net.IP(nil), cfg.AddressCIDR.IP...)
+			copyCfg.AddressCIDR = &cidrCopy
+		}
+		cloned = append(cloned, copyCfg)
 	}
-	if cfg.ToSource != nil {
-		cloned.ToSource = append(net.IP(nil), cfg.ToSource...)
+	return cloned
+}
+
+func cloneNATConfigs(configs []platform.NATConfig) []platform.NATConfig {
+	if len(configs) == 0 {
+		return nil
+	}
+	cloned := make([]platform.NATConfig, 0, len(configs))
+	for _, cfg := range configs {
+		copyCfg := platform.NATConfig{Enabled: cfg.Enabled, Mode: cfg.Mode, Outbound: cfg.Outbound}
+		if cfg.SourceCIDR != nil {
+			cidrCopy := *cfg.SourceCIDR
+			cidrCopy.IP = append(net.IP(nil), cfg.SourceCIDR.IP...)
+			copyCfg.SourceCIDR = &cidrCopy
+		}
+		if cfg.ToSource != nil {
+			copyCfg.ToSource = append(net.IP(nil), cfg.ToSource...)
+		}
+		cloned = append(cloned, copyCfg)
 	}
 	return cloned
 }
@@ -420,26 +517,49 @@ func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot 
 
 func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceSnapshot) error {
 	var firstErr error
-	currentForwardRules := cloneForwardRuleConfig(r.forwardRuleConfig)
-	currentNAT := cloneNATConfig(r.natConfig)
-	if currentNAT != nil && !sameNATConfig(currentNAT, previous.natConfig) {
-		if err := r.network.RemoveNAT(ctx, *currentNAT); err != nil {
-			firstErr = err
+	currentForwardRules := cloneForwardRuleConfigs(r.forwardRuleConfigs)
+	currentTunnels := cloneIPTunnelConfigs(r.exitTunnelConfigs)
+	currentNATs := cloneNATConfigs(r.natConfigs)
+	if !sameNATConfigSets(currentNATs, previous.natConfigs) {
+		for index := len(currentNATs) - 1; index >= 0; index-- {
+			if err := r.network.RemoveNAT(ctx, currentNATs[index]); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	if currentForwardRules != nil && !sameForwardRuleConfig(currentForwardRules, previous.forwardRuleConfig) {
-		if err := r.network.RemoveForwardRules(ctx, *currentForwardRules); err != nil && firstErr == nil {
-			firstErr = err
+	if !sameForwardRuleConfigSets(currentForwardRules, previous.forwardRuleConfigs) {
+		for index := len(currentForwardRules) - 1; index >= 0; index-- {
+			if err := r.network.RemoveForwardRules(ctx, currentForwardRules[index]); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	if previous.forwardRuleConfig != nil && !sameForwardRuleConfig(previous.forwardRuleConfig, currentForwardRules) {
-		if err := r.network.ApplyForwardRules(ctx, *previous.forwardRuleConfig); err != nil && firstErr == nil {
-			firstErr = err
+	if !sameIPTunnelConfigSets(currentTunnels, previous.exitTunnelConfigs) {
+		for index := len(currentTunnels) - 1; index >= 0; index-- {
+			if err := r.network.RemoveIPTunnel(ctx, currentTunnels[index].Name); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	if previous.natConfig != nil && !sameNATConfig(previous.natConfig, currentNAT) {
-		if err := r.network.ApplyNAT(ctx, *previous.natConfig); err != nil && firstErr == nil {
-			firstErr = err
+	if !sameIPTunnelConfigSets(previous.exitTunnelConfigs, currentTunnels) {
+		for _, tunnelCfg := range previous.exitTunnelConfigs {
+			if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if !sameForwardRuleConfigSets(previous.forwardRuleConfigs, currentForwardRules) {
+		for _, forwardCfg := range previous.forwardRuleConfigs {
+			if err := r.network.ApplyForwardRules(ctx, forwardCfg); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if !sameNATConfigSets(previous.natConfigs, currentNATs) {
+		for _, natCfg := range previous.natConfigs {
+			if err := r.network.ApplyNAT(ctx, natCfg); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if r.forwardingManaged && !previous.forwardingManaged {
@@ -452,23 +572,166 @@ func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceS
 			firstErr = err
 		}
 	}
-	r.forwardRuleConfig = cloneForwardRuleConfig(previous.forwardRuleConfig)
-	r.natConfig = cloneNATConfig(previous.natConfig)
+	r.forwardRuleConfigs = cloneForwardRuleConfigs(previous.forwardRuleConfigs)
+	r.exitTunnelConfigs = cloneIPTunnelConfigs(previous.exitTunnelConfigs)
+	r.natConfigs = cloneNATConfigs(previous.natConfigs)
 	r.forwardingManaged = previous.forwardingManaged
 	return firstErr
 }
 
-func sameForwardRuleConfig(left, right *platform.ForwardRuleConfig) bool {
-	if left == nil || right == nil {
-		return left == right
+func applyTunnelConfigs(ctx context.Context, network platform.NetworkManager, configs []platform.IPTunnelConfig) error {
+	for _, tunnelCfg := range configs {
+		if err := network.EnsureIPTunnel(ctx, tunnelCfg); err != nil {
+			return err
+		}
 	}
-	if left.Enabled != right.Enabled || left.Inbound != right.Inbound || left.Outbound != right.Outbound {
+	return nil
+}
+
+func (r *Runner) applySelectedExitTunnels(ctx context.Context, configs []platform.IPTunnelConfig) error {
+	current := cloneIPTunnelConfigs(r.exitTunnelConfigs)
+	if sameIPTunnelConfigSets(current, configs) {
+		return nil
+	}
+	for index := len(current) - 1; index >= 0; index-- {
+		if err := r.network.RemoveIPTunnel(ctx, current[index].Name); err != nil {
+			return err
+		}
+	}
+	if err := applyTunnelConfigs(ctx, r.network, configs); err != nil {
+		return err
+	}
+	r.exitTunnelConfigs = cloneIPTunnelConfigs(configs)
+	return nil
+}
+
+func sameForwardRuleConfigSets(left, right []platform.ForwardRuleConfig) bool {
+	if len(left) != len(right) {
 		return false
 	}
-	if left.SourceCIDR == nil || right.SourceCIDR == nil {
-		return left.SourceCIDR == right.SourceCIDR
+	for index := range left {
+		if left[index].Enabled != right[index].Enabled || left[index].Inbound != right[index].Inbound || left[index].Outbound != right[index].Outbound {
+			return false
+		}
+		if left[index].SourceCIDR == nil || right[index].SourceCIDR == nil {
+			if left[index].SourceCIDR != right[index].SourceCIDR {
+				return false
+			}
+			continue
+		}
+		if left[index].SourceCIDR.String() != right[index].SourceCIDR.String() {
+			return false
+		}
 	}
-	return left.SourceCIDR.String() == right.SourceCIDR.String()
+	return true
+}
+
+func sameIPTunnelConfigSets(left, right []platform.IPTunnelConfig) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index].Name != right[index].Name {
+			return false
+		}
+		if !sameIPValues(left[index].Local, right[index].Local) || !sameIPValues(left[index].Remote, right[index].Remote) {
+			return false
+		}
+		if left[index].AddressCIDR == nil || right[index].AddressCIDR == nil {
+			if left[index].AddressCIDR != right[index].AddressCIDR {
+				return false
+			}
+			continue
+		}
+		if left[index].AddressCIDR.String() != right[index].AddressCIDR.String() {
+			return false
+		}
+	}
+	return true
+}
+
+func sameIPValues(left, right net.IP) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Equal(right)
+}
+
+func exitTunnelConfigsFromConfig(cfgResp *model.ConfigResponse, routeInfo *platform.RouteInfo) ([]platform.IPTunnelConfig, []platform.ForwardRuleConfig, []platform.NATConfig, error) {
+	if cfgResp == nil || len(cfgResp.HostedExitTunnels) == 0 {
+		return nil, nil, nil, nil
+	}
+	localOuter := net.ParseIP(strings.TrimSpace(cfgResp.Self.VirtualIP))
+	if localOuter == nil {
+		return nil, nil, nil, fmt.Errorf("invalid self virtual ip %q", cfgResp.Self.VirtualIP)
+	}
+	configs := make([]platform.IPTunnelConfig, 0, len(cfgResp.HostedExitTunnels))
+	forwardRules := make([]platform.ForwardRuleConfig, 0, len(cfgResp.HostedExitTunnels))
+	natConfigs := make([]platform.NATConfig, 0, len(cfgResp.HostedExitTunnels))
+	for _, tunnel := range cfgResp.HostedExitTunnels {
+		if strings.TrimSpace(tunnel.InterfaceName) == "" || strings.TrimSpace(tunnel.PeerVirtualIP) == "" || strings.TrimSpace(tunnel.LocalTunnelCIDR) == "" {
+			continue
+		}
+		remoteOuter := net.ParseIP(strings.TrimSpace(tunnel.PeerVirtualIP))
+		if remoteOuter == nil {
+			return nil, nil, nil, fmt.Errorf("invalid peer virtual ip %q", tunnel.PeerVirtualIP)
+		}
+		localIP, localNet, err := net.ParseCIDR(strings.TrimSpace(tunnel.LocalTunnelCIDR))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("parse hosted exit tunnel cidr %q: %w", tunnel.LocalTunnelCIDR, err)
+		}
+		localNet.IP = localIP
+		configs = append(configs, platform.IPTunnelConfig{
+			Name:        tunnel.InterfaceName,
+			Local:       localOuter,
+			Remote:      remoteOuter,
+			AddressCIDR: localNet,
+		})
+		sourceCIDR := localNet
+		if len(tunnel.ClientCIDRs) > 0 {
+			_, sourceCIDR, err = net.ParseCIDR(strings.TrimSpace(tunnel.ClientCIDRs[0]))
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("parse hosted exit tunnel client cidr %q: %w", tunnel.ClientCIDRs[0], err)
+			}
+		}
+		forwardRules = append(forwardRules, platform.ForwardRuleConfig{Enabled: true, Inbound: tunnel.InterfaceName, Outbound: routeInfo.Interface, SourceCIDR: sourceCIDR})
+		natCfg := buildExitNATConfig(routeInfo, sourceCIDR)
+		natConfigs = append(natConfigs, *natCfg)
+	}
+	return configs, forwardRules, natConfigs, nil
+}
+
+func selectedExitTunnelConfigsFromConfig(cfgResp *model.ConfigResponse) ([]platform.IPTunnelConfig, string, net.IP, error) {
+	if cfgResp == nil || cfgResp.SelectedExitTunnel == nil {
+		return nil, "", nil, nil
+	}
+	tunnel := cfgResp.SelectedExitTunnel
+	if strings.TrimSpace(tunnel.InterfaceName) == "" || strings.TrimSpace(tunnel.PeerVirtualIP) == "" || strings.TrimSpace(tunnel.LocalTunnelCIDR) == "" {
+		return nil, "", nil, nil
+	}
+	localOuter := net.ParseIP(strings.TrimSpace(cfgResp.Self.VirtualIP))
+	if localOuter == nil {
+		return nil, "", nil, fmt.Errorf("invalid self virtual ip %q", cfgResp.Self.VirtualIP)
+	}
+	remoteOuter := net.ParseIP(strings.TrimSpace(tunnel.PeerVirtualIP))
+	if remoteOuter == nil {
+		return nil, "", nil, fmt.Errorf("invalid selected exit peer virtual ip %q", tunnel.PeerVirtualIP)
+	}
+	localIP, localNet, err := net.ParseCIDR(strings.TrimSpace(tunnel.LocalTunnelCIDR))
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("parse selected exit tunnel cidr %q: %w", tunnel.LocalTunnelCIDR, err)
+	}
+	localNet.IP = localIP
+	peerIP, _, err := net.ParseCIDR(strings.TrimSpace(tunnel.PeerTunnelCIDR))
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("parse selected exit peer cidr %q: %w", tunnel.PeerTunnelCIDR, err)
+	}
+	return []platform.IPTunnelConfig{{
+		Name:        tunnel.InterfaceName,
+		Local:       localOuter,
+		Remote:      remoteOuter,
+		AddressCIDR: localNet,
+	}}, tunnel.InterfaceName, peerIP, nil
 }
 
 func sameNATConfig(left, right *platform.NATConfig) bool {
@@ -488,6 +751,18 @@ func sameNATConfig(left, right *platform.NATConfig) bool {
 		return left.ToSource == nil && right.ToSource == nil
 	}
 	return left.ToSource.String() == right.ToSource.String()
+}
+
+func sameNATConfigSets(left, right []platform.NATConfig) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if !sameNATConfig(&left[index], &right[index]) {
+			return false
+		}
+	}
+	return true
 }
 
 func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
@@ -550,101 +825,6 @@ func peerConfigsFromModel(peers []model.WireGuardPeerConfig) []wg.PeerConfig {
 	return converted
 }
 
-func exitAttachmentPeerFromConfig(cfgResp *model.ConfigResponse) (wg.PeerConfig, bool) {
-	if cfgResp == nil || cfgResp.SelectedExitAttachment == nil {
-		return wg.PeerConfig{}, false
-	}
-	attachment := cfgResp.SelectedExitAttachment
-	if strings.TrimSpace(attachment.RelayPublicKey) == "" || strings.TrimSpace(attachment.RelayEndpoint) == "" {
-		return wg.PeerConfig{}, false
-	}
-	allowedIPs := make([]string, 0, len(attachment.AllowedIPs))
-	for _, allowedIP := range attachment.AllowedIPs {
-		if strings.TrimSpace(allowedIP) == "" {
-			continue
-		}
-		allowedIPs = append(allowedIPs, allowedIP)
-	}
-	if len(allowedIPs) == 0 {
-		return wg.PeerConfig{}, false
-	}
-	return wg.PeerConfig{
-		PublicKey:           attachment.RelayPublicKey,
-		Endpoint:            attachment.RelayEndpoint,
-		AllowedIPs:          allowedIPs,
-		PersistentKeepalive: attachment.PersistentKeepalive,
-	}, true
-}
-
-func hostedAttachmentPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
-	if cfgResp == nil || len(cfgResp.HostedExitAttachments) == 0 {
-		return nil
-	}
-	peers := make([]wg.PeerConfig, 0, len(cfgResp.HostedExitAttachments))
-	for _, attachment := range cfgResp.HostedExitAttachments {
-		if strings.TrimSpace(attachment.RelayPublicKey) == "" || strings.TrimSpace(attachment.RelayEndpoint) == "" {
-			continue
-		}
-		allowedIPs := make([]string, 0, len(attachment.AllowedIPs))
-		for _, allowedIP := range attachment.AllowedIPs {
-			if strings.TrimSpace(allowedIP) == "" {
-				continue
-			}
-			allowedIPs = append(allowedIPs, allowedIP)
-		}
-		if len(allowedIPs) == 0 {
-			continue
-		}
-		peers = append(peers, wg.PeerConfig{
-			PublicKey:           attachment.RelayPublicKey,
-			Endpoint:            attachment.RelayEndpoint,
-			AllowedIPs:          allowedIPs,
-			PersistentKeepalive: attachment.PersistentKeepalive,
-		})
-	}
-	return peers
-}
-
-func hasExitAttachment(cfgResp *model.ConfigResponse) bool {
-	_, ok := exitAttachmentPeerFromConfig(cfgResp)
-	return ok
-}
-
-func isAttachmentDefaultCIDR(cidr string) bool {
-	trimmed := strings.TrimSpace(cidr)
-	switch trimmed {
-	case "0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1":
-		return true
-	default:
-		return false
-	}
-}
-
-func stripDefaultAllowedIPsFromPeers(peers []wg.PeerConfig) []wg.PeerConfig {
-	if len(peers) == 0 {
-		return peers
-	}
-	trimmed := make([]wg.PeerConfig, 0, len(peers))
-	for _, peer := range peers {
-		copyPeer := wg.PeerConfig{
-			PublicKey:           peer.PublicKey,
-			Endpoint:            peer.Endpoint,
-			PersistentKeepalive: peer.PersistentKeepalive,
-		}
-		if len(peer.AllowedIPs) > 0 {
-			copyPeer.AllowedIPs = make([]string, 0, len(peer.AllowedIPs))
-			for _, allowedIP := range peer.AllowedIPs {
-				if isAttachmentDefaultCIDR(allowedIP) {
-					continue
-				}
-				copyPeer.AllowedIPs = append(copyPeer.AllowedIPs, allowedIP)
-			}
-		}
-		trimmed = append(trimmed, copyPeer)
-	}
-	return trimmed
-}
-
 func appendPeerIfMissing(peers []wg.PeerConfig, candidate wg.PeerConfig) []wg.PeerConfig {
 	if strings.TrimSpace(candidate.PublicKey) == "" {
 		return peers
@@ -673,98 +853,73 @@ func collectAllowedIPs(routes []model.RouteSpec) []string {
 	return allowed
 }
 
-func collectOverlayAllowedIPs(routes []model.RouteSpec, useAttachment bool) []string {
-	allowed := collectAllowedIPs(routes)
-	if !useAttachment {
-		return allowed
+func collectOverlayAllowedIPs(routes []model.RouteSpec) []string {
+	return collectAllowedIPs(routes)
+}
+
+func mergeOverlayPeers(basePeers []wg.PeerConfig) []wg.PeerConfig {
+	return compactPeerConfigs(basePeers)
+}
+
+func compactPeerConfigs(peers []wg.PeerConfig) []wg.PeerConfig {
+	if len(peers) == 0 {
+		return nil
 	}
-	trimmed := make([]string, 0, len(allowed))
-	for _, cidr := range allowed {
-		if isAttachmentDefaultCIDR(cidr) {
+	compact := make([]wg.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		if strings.TrimSpace(peer.PublicKey) == "" || len(peer.AllowedIPs) == 0 {
 			continue
 		}
-		trimmed = append(trimmed, cidr)
+		copyPeer := wg.PeerConfig{
+			PublicKey:           peer.PublicKey,
+			Endpoint:            peer.Endpoint,
+			PersistentKeepalive: peer.PersistentKeepalive,
+			AllowedIPs:          append([]string(nil), peer.AllowedIPs...),
+		}
+		compact = append(compact, copyPeer)
 	}
-	if len(trimmed) == 0 {
-		trimmed = append(trimmed, "10.10.0.0/24")
+	if len(compact) == 0 {
+		return nil
 	}
-	return trimmed
+	return compact
 }
 
 func wireGuardPeersFromConfig(cfgResp *model.ConfigResponse) []wg.PeerConfig {
 	if cfgResp == nil {
 		return nil
 	}
-	useAttachment := hasExitAttachment(cfgResp)
 	if cfgResp.OverlayWireGuard != nil {
-		peers := peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers)
-		if useAttachment {
-			peers = stripDefaultAllowedIPsFromPeers(peers)
-		}
-		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
-			peers = appendPeerIfMissing(peers, hostedPeer)
-		}
-		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-			peers = appendPeerIfMissing(peers, attachmentPeer)
-		}
+		peers := mergeOverlayPeers(peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers))
 		if len(peers) > 0 {
 			return peers
 		}
 	}
 	if len(cfgResp.WireGuardPeers) > 0 {
-		peers := peerConfigsFromModel(cfgResp.WireGuardPeers)
-		if useAttachment {
-			peers = stripDefaultAllowedIPsFromPeers(peers)
-		}
-		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
-			peers = appendPeerIfMissing(peers, hostedPeer)
-		}
-		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-			peers = appendPeerIfMissing(peers, attachmentPeer)
-		}
+		peers := mergeOverlayPeers(peerConfigsFromModel(cfgResp.WireGuardPeers))
 		return peers
 	}
 	if strings.TrimSpace(cfgResp.Relay.PublicKey) == "" {
-		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-			return []wg.PeerConfig{attachmentPeer}
-		}
 		return nil
 	}
 	peers := []wg.PeerConfig{{
 		PublicKey:           cfgResp.Relay.PublicKey,
 		Endpoint:            cfgResp.Relay.Endpoint,
-		AllowedIPs:          collectOverlayAllowedIPs(cfgResp.Routes, useAttachment),
+		AllowedIPs:          collectOverlayAllowedIPs(cfgResp.Routes),
 		PersistentKeepalive: 25,
 	}}
-	for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
-		peers = appendPeerIfMissing(peers, hostedPeer)
-	}
-	if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-		peers = appendPeerIfMissing(peers, attachmentPeer)
-	}
-	return peers
+	return mergeOverlayPeers(peers)
 }
 
 func wireGuardConfigFromControl(privateKey string, cfgResp *model.ConfigResponse) (wg.Config, bool) {
 	if cfgResp == nil {
 		return wg.Config{}, false
 	}
-	useAttachment := hasExitAttachment(cfgResp)
 	if cfgResp.OverlayWireGuard != nil {
 		interfaceName := strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName)
 		if interfaceName == "" {
 			interfaceName = defaultInterfaceName
 		}
-		peers := peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers)
-		if useAttachment {
-			peers = stripDefaultAllowedIPsFromPeers(peers)
-		}
-		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
-			peers = appendPeerIfMissing(peers, hostedPeer)
-		}
-		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-			peers = appendPeerIfMissing(peers, attachmentPeer)
-		}
+		peers := mergeOverlayPeers(peerConfigsFromModel(cfgResp.OverlayWireGuard.Peers))
 		if len(peers) == 0 {
 			return wg.Config{}, false
 		}
@@ -781,16 +936,7 @@ func wireGuardConfigFromControl(privateKey string, cfgResp *model.ConfigResponse
 		if interfaceName == "" {
 			interfaceName = defaultInterfaceName
 		}
-		peers := peerConfigsFromModel(cfgResp.WireGuard.Peers)
-		if useAttachment {
-			peers = stripDefaultAllowedIPsFromPeers(peers)
-		}
-		for _, hostedPeer := range hostedAttachmentPeersFromConfig(cfgResp) {
-			peers = appendPeerIfMissing(peers, hostedPeer)
-		}
-		if attachmentPeer, ok := exitAttachmentPeerFromConfig(cfgResp); ok {
-			peers = appendPeerIfMissing(peers, attachmentPeer)
-		}
+		peers := mergeOverlayPeers(peerConfigsFromModel(cfgResp.WireGuard.Peers))
 		if len(peers) == 0 {
 			return wg.Config{}, false
 		}

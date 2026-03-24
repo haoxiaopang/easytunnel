@@ -62,8 +62,8 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 15. Linux `exit` 节点已具备最小 forwarding 与受控 NAT 工作流；在可确定出口源地址时使用 iptables `SNAT`，否则回退到 `MASQUERADE`。
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
-18. 旧的单 relay 冲突回落与冲突注入验证脚本仍保留，用于保护和回归验证历史数据面；但默认实现路径已经开始从“单 relay 冲突兜底”迁移到“overlay relay + per-exit relay instance”的模型。
-19. 控制面内部已经补上按 exit 节点聚合活动客户端集合的查询基础，并已把 server 侧 relay 的内部职责初步拆成 `OverlayRelayManager` 与 `ExitRelayPool` 两层兼容骨架；`ExitRelayPool` 现在已经会维护按 exit 节点分组的实例状态表，为实例预分配接口名、监听端口和私钥路径等运行时元数据，并通过统一的 `PrepareRuntime` / `CloseRuntime` 生命周期确保实例密钥材料可用。当前阶段，server 端的多实例 attachment 模型仍处于实验中：单实例真实出网已回退到旧的单-relay 数据面并重新验证通过，而多实例并发所需的“attachment 入站后由服务端继续转发到 exit 节点”的链路尚未打通；`selected_exit_attachment` / `hosted_exit_attachments` 字段与 agent 侧消费逻辑已经具备实验基础，但当前还不能视为已完成的数据面能力。
+18. 旧的单 relay 冲突回落与冲突注入验证脚本仍保留，用于保护和回归验证历史数据面；稳定的单出口路径继续沿用已验证通过的单-relay 数据面。
+19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经开始下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧也已接入对应的 Linux tunnel 管理逻辑；server 继续只承担基础 overlay relay 和控制面职责。当前多出口真实 HTTP 出网仍处于实验联调中，但旧的 attachment 双 WG 设计已经不再是目标方向。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
@@ -85,12 +85,18 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 2. VPS 同时承担控制面和 WireGuard 中继角色。
 3. 所有客户端先与 VPS 建立覆盖网隧道。
 4. 客户端之间的流量先经 VPS 转发。
-5. 当客户端启用出口节点时，默认路由被切到覆盖网络，再由目标出口节点执行转发和 NAT。
+5. 当客户端启用出口节点时，默认路由会进一步切到一条建立在 overlay 之上的 client/exit IP tunnel，再由目标出口节点执行转发和 NAT。
 
 简化后的流量路径：
 
 1. 普通互访：设备 A -> VPS -> 设备 B
-2. 出口节点出网：设备 A -> VPS -> 设备 B -> 公网
+2. 出口节点出网：设备 A -> overlay WG -> 设备 B -> 公网
+
+其中第二条路径的含义是：
+
+1. client 与 exit 的默认出网流量先进入一条建立在 overlay 之上的 IP tunnel。
+2. 这条 tunnel 的外层仍然通过 VPS relay 转发。
+3. VPS 不再负责 client 到 exit 的第二层数据面分流或转发。
 
 这样设计的原因很直接：
 
@@ -283,11 +289,12 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 将节点虚拟 IP 绑定到接口
 3. 安装控制面下发的基础路由
 
-当前控制面返回的 WireGuard 相关字段处于过渡阶段：
+当前控制面返回的网络字段处于过渡阶段：
 
-1. `overlay_wireguard` 表示基础覆盖网接入配置，后续会成为主字段。
-2. 旧的 `wireguard` 和 `wireguard_peers` 仍保留，用于兼容当前 agent 和单 relay 数据面。
-3. `selected_exit_attachment` 与 `hosted_exit_attachments` 的结构和 agent 侧消费逻辑已经接入，用于继续推进多实例 relay 实验；但当前稳定路径仍以单实例旧数据面为准：当只存在单个活动 exit 节点时，服务端会继续沿用已验证通过的单-relay 默认前缀模型，以确保单出口真实出网稳定。多实例 attachment 数据面的服务端转发链路仍需单独实现和验证。
+1. `overlay_wireguard` 表示基础覆盖网接入配置，是当前主数据面字段。
+2. 旧的 `wireguard` 和 `wireguard_peers` 仍保留，用于兼容当前 agent 和稳定的单出口路径。
+3. `selected_exit_tunnel` 与 `hosted_exit_tunnels` 用于当前多出口实验路线：client 与 selected exit 在已有 overlay 可达性的基础上直接建立 IP tunnel。
+4. 旧的 `selected_exit_attachment` 与 `hosted_exit_attachments` 仍可能暂时存在于模型中，但不再代表当前目标架构。
 
 如果当前节点角色是 `exit`，agent 还会继续尝试：
 
@@ -312,10 +319,10 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前已经具备最小默认路由切换与 relay 保底路由基础，但还没有完成更稳健的回滚与恢复。
 4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，但 nftables 兼容、shutdown 全链路回滚和持久化恢复仍未完成。
-5. 当前 relay 虽然已经会在启动和重同步时清理自己管理的 exit 策略路由，但因为仍是“单 relay WireGuard 设备 + peer AllowedIPs 分流”的最小模型，所以同一时间只支持一个被激活的 exit 节点；如果不同客户端同时选择不同 exit 节点，控制面会明确拒绝。
+5. 单出口稳定路径已经验证通过；多出口路径正在切换到“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型，因此当前多出口并发还不能视为稳定能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供一个 Linux 单机实验脚本，用于验证基础 overlay 互通、出口节点选择、默认路由切换以及真实 HTTP 出网路径。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 用于持续联调当前的多出口实验实现。
 
 ## 出口节点脚本
 

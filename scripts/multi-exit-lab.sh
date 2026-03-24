@@ -70,7 +70,7 @@ cleanup() {
 		log "保留实验现场: $LAB_DIR"
 		log "保留的 namespace: $NS_A $NS_B $NS_C $NS_D $NS_WAN"
 		log "保留的 bridge: $BRIDGE_NAME $WAN_BRIDGE_NAME"
-		log "手工清理命令: sudo ip netns del $NS_A; sudo ip netns del $NS_B; sudo ip netns del $NS_C; sudo ip netns del $NS_D; sudo ip netns del $NS_WAN; sudo ip link del $BRIDGE_NAME; sudo ip link del $WAN_BRIDGE_NAME; sudo rm -rf $LAB_DIR"
+		log "手工清理命令: sudo ip netns del $NS_A; sudo ip netns del $NS_B; sudo ip netns del $NS_C; sudo ip netns del $NS_D; sudo ip netns del $NS_WAN; sudo ip link del $VETH_A_HOST; sudo ip link del $VETH_B_HOST; sudo ip link del $VETH_C_HOST; sudo ip link del $VETH_D_HOST; sudo ip link del $VETH_B_WAN_HOST; sudo ip link del $VETH_C_WAN_HOST; sudo ip link del $VETH_WAN_HOST; sudo ip link del $BRIDGE_NAME; sudo ip link del $WAN_BRIDGE_NAME; sudo rm -rf $LAB_DIR"
 		return
 	fi
 
@@ -86,6 +86,13 @@ cleanup() {
 	ip netns del "$NS_C" >/dev/null 2>&1
 	ip netns del "$NS_D" >/dev/null 2>&1
 	ip netns del "$NS_WAN" >/dev/null 2>&1
+	ip link del "$VETH_A_HOST" >/dev/null 2>&1
+	ip link del "$VETH_B_HOST" >/dev/null 2>&1
+	ip link del "$VETH_C_HOST" >/dev/null 2>&1
+	ip link del "$VETH_D_HOST" >/dev/null 2>&1
+	ip link del "$VETH_B_WAN_HOST" >/dev/null 2>&1
+	ip link del "$VETH_C_WAN_HOST" >/dev/null 2>&1
+	ip link del "$VETH_WAN_HOST" >/dev/null 2>&1
 	ip link del "$BRIDGE_NAME" >/dev/null 2>&1
 	ip link del "$WAN_BRIDGE_NAME" >/dev/null 2>&1
 
@@ -279,6 +286,25 @@ wait_for_file_value() {
 	return 1
 }
 
+wait_for_block_value() {
+	local file_path=$1
+	local block_key=$2
+	local value_key=$3
+
+	for _ in $(seq 1 60); do
+		if [[ -f "$file_path" ]]; then
+			local value
+			value=$(sed -n "/\"${block_key}\"/,/^[[:space:]]*[}\]]/p" "$file_path" | grep -m1 "\"${value_key}\"" | sed -E 's/.*: *"?([^",}]+)"?.*/\1/' || true)
+			if [[ -n "$value" && "$value" != "null" ]]; then
+				printf '%s\n' "$value"
+				return 0
+			fi
+		fi
+		sleep 0.5
+	done
+	return 1
+}
+
 wait_for_config_version() {
 	local file_path=$1
 	local expected_version=$2
@@ -357,6 +383,13 @@ ip netns del "$NS_B" >/dev/null 2>&1 || true
 ip netns del "$NS_C" >/dev/null 2>&1 || true
 ip netns del "$NS_D" >/dev/null 2>&1 || true
 ip netns del "$NS_WAN" >/dev/null 2>&1 || true
+ip link del "$VETH_A_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_B_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_C_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_D_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_B_WAN_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_C_WAN_HOST" >/dev/null 2>&1 || true
+ip link del "$VETH_WAN_HOST" >/dev/null 2>&1 || true
 ip link del "$BRIDGE_NAME" >/dev/null 2>&1 || true
 ip link del "$WAN_BRIDGE_NAME" >/dev/null 2>&1 || true
 rm -rf "$LAB_DIR"
@@ -435,11 +468,26 @@ AGENT_D_PID=$!
 NODE_D_ID=$(wait_for_file_value "$LAB_DIR/node-d-state.json" node_id) || { log "node-d 未能写出 node_id"; exit 1; }
 NODE_D_IP=$(wait_for_file_value "$LAB_DIR/node-d-state.json" virtual_ip) || { log "node-d 未能写出 virtual_ip"; exit 1; }
 
-log "等待 overlay 建立"
+log "等待到对应出口节点的 overlay 链路建立"
+wait_for_config_version "$LAB_DIR/node-b-state.json" 7 || { log "node-b 未在预期时间内应用配置 version=7"; exit 1; }
+wait_for_config_version "$LAB_DIR/node-c-state.json" 7 || { log "node-c 未在预期时间内应用配置 version=7"; exit 1; }
 wait_for_config_version "$LAB_DIR/node-a-state.json" 7 || { log "node-a 未在预期时间内应用配置 version=7"; exit 1; }
 wait_for_config_version "$LAB_DIR/node-d-state.json" 7 || { log "node-d 未在预期时间内应用配置 version=7"; exit 1; }
-wait_for_ping "$NS_A" "10.10.0.1" || { log "node-a 无法 ping 通 relay 覆盖网地址"; exit 1; }
-wait_for_ping "$NS_D" "10.10.0.1" || { log "node-d 无法 ping 通 relay 覆盖网地址"; exit 1; }
+
+NODE_A_EXIT_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-a-state.json" selected_exit_tunnel interface_name) || { log "node-a 未收到 selected_exit_tunnel.interface_name"; exit 1; }
+NODE_D_EXIT_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-d-state.json" selected_exit_tunnel interface_name) || { log "node-d 未收到 selected_exit_tunnel.interface_name"; exit 1; }
+NODE_B_HOSTED_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-b-state.json" hosted_exit_tunnels interface_name) || { log "node-b 未收到 hosted_exit_tunnels.interface_name"; exit 1; }
+NODE_C_HOSTED_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-c-state.json" hosted_exit_tunnels interface_name) || { log "node-c 未收到 hosted_exit_tunnels.interface_name"; exit 1; }
+
+log "先验证四个节点到 relay 覆盖网地址的链路"
+wait_for_ping "$NS_A" "10.10.0.1" || { log "node-a 无法 ping 通 relay 覆盖网地址 10.10.0.1"; exit 1; }
+wait_for_ping "$NS_B" "10.10.0.1" || { log "node-b 无法 ping 通 relay 覆盖网地址 10.10.0.1"; exit 1; }
+wait_for_ping "$NS_C" "10.10.0.1" || { log "node-c 无法 ping 通 relay 覆盖网地址 10.10.0.1"; exit 1; }
+wait_for_ping "$NS_D" "10.10.0.1" || { log "node-d 无法 ping 通 relay 覆盖网地址 10.10.0.1"; exit 1; }
+
+log "再验证两个 client 到各自出口节点的 overlay 链路"
+wait_for_ping "$NS_A" "$NODE_B_IP" || { log "node-a 无法 ping 通 node-b 的覆盖网地址 ${NODE_B_IP}"; exit 1; }
+wait_for_ping "$NS_D" "$NODE_C_IP" || { log "node-d 无法 ping 通 node-c 的覆盖网地址 ${NODE_C_IP}"; exit 1; }
 
 SELECTED_EXIT_D=$(wait_for_file_value "$LAB_DIR/node-d-state.json" selected_exit_node_id) || { log "node-d 未能写出 selected_exit_node_id"; exit 1; }
 if [[ "$SELECTED_EXIT_D" != "$NODE_C_ID" ]]; then
@@ -447,9 +495,9 @@ if [[ "$SELECTED_EXIT_D" != "$NODE_C_ID" ]]; then
 	exit 1
 fi
 
-log "验证两个 client 的公网默认路由都已切到 easytunnel0"
-wait_for_command_match "$NS_A" "ip route get 8.8.8.8" 'dev easytunnel0' || { log "node-a 到公网地址的路由未切到 easytunnel0"; exit 1; }
-wait_for_command_match "$NS_D" "ip route get 8.8.8.8" 'dev easytunnel0' || { log "node-d 到公网地址的路由未切到 easytunnel0"; exit 1; }
+log "验证两个 client 的公网默认路由都已切到 selected-exit tunnel"
+wait_for_command_match "$NS_A" "ip route get 8.8.8.8" "dev ${NODE_A_EXIT_TUN_IF}" || { log "node-a 到公网地址的路由未切到 ${NODE_A_EXIT_TUN_IF}"; exit 1; }
+wait_for_command_match "$NS_D" "ip route get 8.8.8.8" "dev ${NODE_D_EXIT_TUN_IF}" || { log "node-d 到公网地址的路由未切到 ${NODE_D_EXIT_TUN_IF}"; exit 1; }
 
 log "验证两个 client 到 relay 公网地址仍保留物理路由"
 wait_for_command_match "$NS_A" "ip route get ${HOST_IP}" "dev ${VETH_A_NS}|via ${HOST_IP}" || { log "node-a 到 relay 公网地址的物理保底路由不存在"; exit 1; }
@@ -458,10 +506,10 @@ wait_for_command_match "$NS_D" "ip route get ${HOST_IP}" "dev ${VETH_D_NS}|via $
 log "验证两个 exit 节点已开启 forwarding 与 NAT"
 wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" '^1$' || { log "node-b 未开启 IPv4 forwarding"; exit 1; }
 wait_for_command_match "$NS_C" "cat /proc/sys/net/ipv4/ip_forward" '^1$' || { log "node-c 未开启 IPv4 forwarding"; exit 1; }
-wait_for_command_match "$NS_B" "iptables -S FORWARD" -- '-A FORWARD .*10\.10\.0\.0/24' || { log "node-b 未写入 FORWARD 规则"; exit 1; }
-wait_for_command_match "$NS_C" "iptables -S FORWARD" -- '-A FORWARD .*10\.10\.0\.0/24' || { log "node-c 未写入 FORWARD 规则"; exit 1; }
-assert_nat_rule "$NS_B" "$NODE_B_WAN_IP" || { log "node-b 未写入 NAT 规则"; exit 1; }
-assert_nat_rule "$NS_C" "$NODE_C_WAN_IP" || { log "node-c 未写入 NAT 规则"; exit 1; }
+wait_for_command_match "$NS_B" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_B_HOSTED_TUN_IF}" || { log "node-b 未写入 ${NODE_B_HOSTED_TUN_IF} 的 FORWARD 规则"; exit 1; }
+wait_for_command_match "$NS_C" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_C_HOSTED_TUN_IF}" || { log "node-c 未写入 ${NODE_C_HOSTED_TUN_IF} 的 FORWARD 规则"; exit 1; }
+wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" -- "(SNAT --to-source ${NODE_B_WAN_IP}|MASQUERADE)" || { log "node-b 未写入 NAT 规则"; exit 1; }
+wait_for_command_match "$NS_C" "iptables -t nat -S POSTROUTING" -- "(SNAT --to-source ${NODE_C_WAN_IP}|MASQUERADE)" || { log "node-c 未写入 NAT 规则"; exit 1; }
 
 log "验证两个 client 分别通过不同 exit 发起真实 HTTP 出网请求"
 wait_for_http_response "$NS_A" "http://${WAN_SERVICE_IP}:${WAN_SERVICE_PORT}/whoami" "${NODE_B_WAN_IP}" || {

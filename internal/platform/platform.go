@@ -60,6 +60,13 @@ type ForwardRuleConfig struct {
 	SourceCIDR *net.IPNet
 }
 
+type IPTunnelConfig struct {
+	Name        string
+	Local       net.IP
+	Remote      net.IP
+	AddressCIDR *net.IPNet
+}
+
 type NetworkManager interface {
 	Initialize(context.Context) error
 	CreateTUN(context.Context, TUNConfig) error
@@ -76,6 +83,8 @@ type NetworkManager interface {
 	RemoveForwardRules(context.Context, ForwardRuleConfig) error
 	ApplyNAT(context.Context, NATConfig) error
 	RemoveNAT(context.Context, NATConfig) error
+	EnsureIPTunnel(context.Context, IPTunnelConfig) error
+	RemoveIPTunnel(context.Context, string) error
 	Close() error
 }
 
@@ -104,4 +113,8 @@ func (StubManager) ApplyForwardRules(context.Context, ForwardRuleConfig) error {
 func (StubManager) RemoveForwardRules(context.Context, ForwardRuleConfig) error { return nil }
 func (StubManager) ApplyNAT(context.Context, NATConfig) error                   { return fmt.Errorf("not implemented") }
 func (StubManager) RemoveNAT(context.Context, NATConfig) error                  { return nil }
-func (StubManager) Close() error                                                { return nil }
+func (StubManager) EnsureIPTunnel(context.Context, IPTunnelConfig) error {
+	return fmt.Errorf("not implemented")
+}
+func (StubManager) RemoveIPTunnel(context.Context, string) error { return nil }
+func (StubManager) Close() error                                 { return nil }
