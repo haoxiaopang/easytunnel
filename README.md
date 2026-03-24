@@ -55,21 +55,22 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 8. 示例配置文件已经提供。
 9. 项目当前可以通过 `go build ./...` 编译通过，并能执行 `genkey` 冒烟测试。
 10. 已增加 WireGuard 设备封装、Linux 网络管理器和基础路由管理器。
-11. agent 已经开始直接消费控制面下发的完整 WireGuard 设备配置；当前控制面已开始显式下发 `overlay_wireguard` 作为基础覆盖网配置，agent 会优先消费该字段，并继续兼容旧的 `wireguard` 字段，以便后续把 exit relay attachment 从基础 overlay 配置中拆出来。
+11. agent 已经开始直接消费控制面下发的完整 WireGuard 设备配置；当前控制面已开始显式下发 `overlay_wireguard` 作为基础覆盖网配置，agent 会优先消费该字段，并继续兼容旧的 `wireguard` 字段，以维持当前稳定路径。
 12. server 启动时会创建 VPS 侧最小 WireGuard relay 接口，并根据已注册节点把 peer 以 `/32` 形式写入 relay 配置。
 13. server 端会自动确保 relay 私钥存在，并校验或回填 `relay_public_key`。
 14. agent 已接入 `preferred_exit_node`，可自动把期望出口节点同步到控制面。
 15. Linux `exit` 节点已具备最小 forwarding 与受控 NAT 工作流；在可确定出口源地址时使用 iptables `SNAT`，否则回退到 `MASQUERADE`。
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
-18. 旧的单 relay 冲突回落与冲突注入验证脚本仍保留，用于保护和回归验证历史数据面；稳定的单出口路径继续沿用已验证通过的单-relay 数据面。
-19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经开始下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧也已接入对应的 Linux tunnel 管理逻辑；server 继续只承担基础 overlay relay 和控制面职责。当前多出口真实 HTTP 出网仍处于实验联调中，但旧的 attachment 双 WG 设计已经不再是目标方向。
+18. 稳定的单出口路径继续沿用已验证通过的数据面；与历史单-relay 冲突模型相关的验证脚本仅作为兼容回归保留，不再代表当前主线架构。
+19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧也已接入对应的 Linux tunnel 管理逻辑；server 继续只承担基础 overlay relay 和控制面职责，历史 experimental per-exit relay 过渡层已经从主实现中删除。
+20. 当前仓库内两条验证路径都已经重新通过：`scripts/exit-node-lab.sh` 可稳定验证单出口真实 HTTP 出网，`scripts/multi-exit-lab.sh` 可验证两个 client 同时选择不同 exit 时的真实 HTTP 出网。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
 1. Linux 数据面目前已经具备最小可联调闭环，并补上了一层默认路由、FORWARD 规则和 NAT 的回滚与幂等保护，但仍未覆盖完整 shutdown 回滚、持久化恢复和更稳健的异常处理。
 2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 shutdown 全链路回滚和持久化恢复仍未完成。
-3. 虽然 server 已具备最小 relay 配置能力，并继续补强了异常恢复与清理回滚，但当前单 relay 数据面模型仍不支持多出口并发。
+3. 虽然 server 已具备最小 relay 配置能力，并继续补强了异常恢复与清理回滚，但多出口路径当前仍属于实验能力，尚未承诺稳定性、自动恢复和长期兼容性。
 4. Windows 的 Wintun 接入仍未实现。
 5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
@@ -107,46 +108,73 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 
 ## 目录结构
 
-当前项目目录按职责分层：
+当前仓库的主要目录和职责如下：
 
 1. [cmd/easytunnel/main.go](cmd/easytunnel/main.go)
-CLI 入口，负责子命令分发。
+CLI 入口，负责 `server`、`agent up`、`genkey` 等子命令分发。
 
-2. [internal/config/config.go](internal/config/config.go)
-配置文件解析与基础校验。
+2. [internal/agent/agent.go](internal/agent/agent.go)
+agent 主流程，负责注册、拉配置、心跳、本地状态保存，以及 overlay WireGuard、selected-exit tunnel、exit NAT/FORWARD 的应用。
 
-3. [internal/model/types.go](internal/model/types.go)
-控制面和 agent 共用的数据模型。
+3. [internal/config/config.go](internal/config/config.go)
+服务端和客户端配置解析与基础校验。
 
-4. [internal/control/server/server.go](internal/control/server/server.go)
-控制面 HTTP 服务入口和路由处理。
-
-5. [internal/control/server/store.go](internal/control/server/store.go)
-SQLite 存储、节点注册、心跳、配置版本和出口节点选择逻辑。
-
-6. [internal/control/client/client.go](internal/control/client/client.go)
+4. [internal/control/client/client.go](internal/control/client/client.go)
 agent 调用控制面 API 的客户端封装。
 
-7. [internal/agent/agent.go](internal/agent/agent.go)
-agent 主流程、注册、拉配置、心跳和本地 state 管理。
+5. [internal/control/server/server.go](internal/control/server/server.go)
+控制面 HTTP 服务入口和路由处理。
 
-8. [internal/state/store.go](internal/state/store.go)
-本地状态持久化。
+6. [internal/control/server/store.go](internal/control/server/store.go)
+SQLite 存储、节点注册、心跳、配置版本、出口节点选择，以及配置快照生成逻辑。
 
-9. [internal/platform/platform.go](internal/platform/platform.go)
+7. [internal/control/server/relay.go](internal/control/server/relay.go)
+server 侧 relay 管理入口，负责 overlay relay 状态同步与 direct-tunnel 相关配置增强。
+
+8. [internal/control/server/relay_overlay_linux.go](internal/control/server/relay_overlay_linux.go)
+Linux 下的基础 overlay relay 设备管理。
+
+9. [internal/control/server/relay_exit_pool_linux.go](internal/control/server/relay_exit_pool_linux.go)
+单出口兼容路径与多出口 direct-tunnel 配置阶段的 server 侧同步编排。
+
+10. [internal/control/server/relay_exit_routes_linux.go](internal/control/server/relay_exit_routes_linux.go)
+server 侧单出口兼容路由的安装、恢复与清理。
+
+11. [internal/model/types.go](internal/model/types.go)
+控制面和 agent 共用的数据模型，包括 `overlay_wireguard`、`selected_exit_tunnel`、`hosted_exit_tunnels` 等结构。
+
+12. [internal/platform/platform.go](internal/platform/platform.go)
 平台抽象接口。
 
-10. [internal/platform/manager_linux.go](internal/platform/manager_linux.go)
-Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding、FORWARD 规则治理和受控 iptables NAT 能力。
+13. [internal/platform/manager_linux.go](internal/platform/manager_linux.go)
+Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding、FORWARD 规则治理、受控 iptables NAT 和 IP tunnel 生命周期管理。
 
-11. [internal/route/manager.go](internal/route/manager.go)
-根据控制面返回的路由目标生成并安装系统路由。
+14. [internal/platform/manager_default.go](internal/platform/manager_default.go)
+非 Linux 平台的占位实现。
 
-12. [internal/wg/device.go](internal/wg/device.go)
+15. [internal/route/manager.go](internal/route/manager.go)
+根据控制面返回的路由目标生成并安装系统路由，包含默认路由 fallback 与恢复逻辑。
+
+16. [internal/state/store.go](internal/state/store.go)
+本地状态持久化，包含最近收到的配置和路由快照。
+
+17. [internal/wg/device.go](internal/wg/device.go)
 对 wireguard-go 的最小封装，负责创建设备并按 UAPI 配置 peer。
 
-13. [internal/wgkey/key.go](internal/wgkey/key.go)
+18. [internal/wgkey/key.go](internal/wgkey/key.go)
 本地 X25519 密钥生成与读取。
+
+19. [scripts/exit-node-lab.sh](scripts/exit-node-lab.sh)
+稳定单出口验证脚本。
+
+20. [scripts/multi-exit-lab.sh](scripts/multi-exit-lab.sh)
+当前多出口 direct-tunnel 实验验证脚本。
+
+21. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+当前多出口架构设计文档。
+
+22. [configs/real-env](configs/real-env)
+真实环境配置样例目录。
 
 ## 控制面 API
 
@@ -243,9 +271,14 @@ VPS 在覆盖网中的虚拟地址，当前默认 10.10.0.1。
 当前支持 `client` 或 `exit`。
 
 注意：Windows 一期不能作为出口节点，服务端会拒绝这类注册。
+
+### 2. 准备本地配置文件
+
+```bash
 cp server.example.yaml server.yaml
 cp client.example.yaml client.yaml
 ```
+
 ### 3. 安装依赖并编译
 
 ```bash
@@ -289,12 +322,12 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 将节点虚拟 IP 绑定到接口
 3. 安装控制面下发的基础路由
 
-当前控制面返回的网络字段处于过渡阶段：
+当前控制面返回的网络字段处于当前实现可用状态：
 
 1. `overlay_wireguard` 表示基础覆盖网接入配置，是当前主数据面字段。
 2. 旧的 `wireguard` 和 `wireguard_peers` 仍保留，用于兼容当前 agent 和稳定的单出口路径。
 3. `selected_exit_tunnel` 与 `hosted_exit_tunnels` 用于当前多出口实验路线：client 与 selected exit 在已有 overlay 可达性的基础上直接建立 IP tunnel。
-4. 旧的 `selected_exit_attachment` 与 `hosted_exit_attachments` 仍可能暂时存在于模型中，但不再代表当前目标架构。
+4. 旧的 `selected_exit_attachment` 与 `hosted_exit_attachments` 已经从当前主模型和主流程中移除，不再代表当前架构。
 
 如果当前节点角色是 `exit`，agent 还会继续尝试：
 
@@ -319,10 +352,10 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前已经具备最小默认路由切换与 relay 保底路由基础，但还没有完成更稳健的回滚与恢复。
 4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，但 nftables 兼容、shutdown 全链路回滚和持久化恢复仍未完成。
-5. 单出口稳定路径已经验证通过；多出口路径正在切换到“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型，因此当前多出口并发还不能视为稳定能力。
+5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 用于持续联调当前的多出口实验实现。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果。
 
 ## 出口节点脚本
 
@@ -334,11 +367,11 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 启动一个 `exit` 角色的 node-b
 3. 启动一个把 `preferred_exit_node` 指向 node-b 的 node-a
 4. 验证 node-a 已将出口节点选择同步到控制面
-5. 验证 node-a 的公网默认路由已切到 `easytunnel0`
+5. 验证 node-a 的公网默认路由已切到 `selected-exit tunnel`
 6. 验证 node-a 到 relay 公网地址仍保留物理保底路由
 7. 在独立的“公网模拟” namespace 中启动 HTTP 回显服务
-8. 验证 node-b 已开启 IPv4 forwarding 并写入 NAT 规则
-9. 让 node-a 通过 tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址已经变成 node-b 的公网侧地址
+8. 验证 node-b 已开启 IPv4 forwarding，并按 `hosted_exit_tunnels` 写入对应的 FORWARD 和 NAT 规则
+9. 让 node-a 通过 selected-exit tunnel 和 node-b 发起真实 HTTP 请求，并确认服务端看到的源地址已经变成 node-b 的公网侧地址
 
 运行方式：
 
@@ -356,23 +389,25 @@ sudo bash scripts/exit-node-lab.sh --keep
 
 这里的“公网”仍然是单机实验里的独立 namespace，而不是真实互联网，因此它验证的是数据路径正确性，而不是第三方公网可达性或外部站点稳定性。
 
-当前还要注意一个实现边界：这个脚本验证的是“单个被激活 exit 节点”的真实出网路径。对于“多个不同 exit 节点同时被不同客户端选中”的场景，当前控制面会直接拒绝，因为 relay 还没有实现多出口并发分流所需的更完整数据面模型。
+当前还要注意一个实现边界：这个脚本只验证“单个被激活 exit 节点”的真实出网路径；多个不同 exit 节点同时被不同客户端选中的场景，已经由单独的多出口实验脚本覆盖。
 
-仓库还提供一个 relay 冲突注入验证脚本：[scripts/relay-conflict-lab.sh](scripts/relay-conflict-lab.sh)
+仓库还提供一个多出口实验脚本：[scripts/multi-exit-lab.sh](scripts/multi-exit-lab.sh)
 
-这个脚本会先让节点完成正常注册和单出口选择，再直接向 SQLite 注入“两个不同 client 选择两个不同 exit 节点”的冲突状态，然后重启 server，验证：
+这个脚本会在一台 Linux 主机上完成下面这些动作：
 
-1. relay 仍能以安全基线启动
-2. relay 接口仍然存在
-3. 已清理冲突前残留的 exit 策略路由
-
-当 relay 因这种冲突进入安全基线时，`/health` 仍会返回整体存活状态，但会额外携带 `relay.mode=safe-baseline` 和对应 `reason`，用于区分“服务可用但 relay 已降级”与“relay 正常转发”两种状态。
+1. 启动两个 Linux exit 节点和两个 client。
+2. 让两个 client 分别选择不同的 exit 节点。
+3. 验证四个节点到 relay 覆盖网地址的连通性。
+4. 验证两个 client 到各自 selected exit 的 overlay 连通性。
+5. 验证两个 client 的默认路由都已经切到各自的 selected-exit tunnel。
+6. 验证到 relay 公网地址的物理保底路由仍然存在。
+7. 验证两个 exit 节点都已经写入对应的 forwarding 和 NAT 规则。
+8. 验证两个 client 真实 HTTP 出网时分别呈现不同的公网出口地址。
 
 运行方式：
 
 ```bash
-go build -o ./bin/easytunnel ./cmd/easytunnel
-sudo bash scripts/relay-conflict-lab.sh
+sudo bash scripts/multi-exit-lab.sh
 ```
 
 ## 开发路线
@@ -419,15 +454,14 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
 - [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
-- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 exit 策略路由
-- [x] 提供 relay 冲突注入验证脚本，并验证冲突场景下 relay 安全基线回落、接口存活与 exit 策略路由清理
+- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与单出口兼容路由
 
 ### 一期剩余工作
 
 下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
 
 - [ ] 继续完善服务端 WireGuard 中继面的异常恢复与清理回滚
-- [ ] 为多出口并发设计并实现新的 relay 数据面模型（设计草案见 [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)）
+- [ ] 继续收敛当前多出口 direct-tunnel 实现的命名、恢复逻辑和兼容层边界
 - [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
 - [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
 - [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑
@@ -493,4 +527,4 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 2. 一个具备注册和配置同步基础能力的 agent 原型
 3. 一个已经具备最小 Linux 数据面和出口出网能力、但仍需补稳定性和 Windows 支持的组网项目
 
-后续工作的重心非常明确：先把 Linux 数据面做通，再把 Linux 出口节点做稳，最后补 Windows 普通客户端。
+后续工作的重心非常明确：先把当前 Linux 数据面和 direct-tunnel 多出口路径做稳，再补 Windows 普通客户端。

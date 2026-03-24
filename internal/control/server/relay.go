@@ -169,9 +169,6 @@ func (m *RelayManager) EnrichConfigSnapshot(nodeID string, snapshot *model.Confi
 	}
 	snapshot.SelectedExitTunnel = nil
 	snapshot.HostedExitTunnels = nil
-	if m.exitPool.useSingleExitCompatibilityPath() {
-		return nil
-	}
 	selectedTunnel, err := m.selectedExitTunnelLocked(nodeID)
 	if err != nil {
 		return err
@@ -186,9 +183,6 @@ func (m *RelayManager) EnrichConfigSnapshot(nodeID string, snapshot *model.Confi
 }
 
 func (m *RelayManager) selectedExitTunnelLocked(nodeID string) (*model.SelectedExitTunnel, error) {
-	if m.exitPool.useSingleExitCompatibilityPath() {
-		return nil, nil
-	}
 	selectedExitNodeID, enabled, err := m.store.selectedExitNode(nodeID)
 	if err != nil {
 		return nil, err
@@ -216,9 +210,6 @@ func (m *RelayManager) selectedExitTunnelLocked(nodeID string) (*model.SelectedE
 }
 
 func (m *RelayManager) hostedExitTunnelsLocked(nodeID string) ([]model.HostedExitTunnel, error) {
-	if m.exitPool.useSingleExitCompatibilityPath() {
-		return nil, nil
-	}
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, nil
 	}

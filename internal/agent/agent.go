@@ -341,10 +341,6 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if cfgResp == nil || cfgResp.Self.Role != model.RoleExitNode {
 		return nil
 	}
-	overlayCIDR := overlayCIDRFromRoutes(cfgResp.Routes)
-	if overlayCIDR == nil {
-		return nil
-	}
 	routeInfo, err := r.network.LookupRoute(ctx, defaultEgressProbeIP())
 	if err != nil {
 		return err
@@ -359,6 +355,9 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if err != nil {
 		return err
 	}
+	if len(tunnelConfigs) == 0 {
+		return nil
+	}
 	forwardingEnabled, err := r.network.ForwardingEnabled(ctx)
 	if err != nil {
 		return err
@@ -368,19 +367,6 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 			return err
 		}
 		r.forwardingManaged = true
-	}
-	if len(tunnelConfigs) == 0 {
-		forwardCfg := platform.ForwardRuleConfig{Enabled: true, Inbound: tunnelInterfaceName(cfgResp), Outbound: routeInfo.Interface, SourceCIDR: overlayCIDR}
-		if err := r.network.ApplyForwardRules(ctx, forwardCfg); err != nil {
-			return err
-		}
-		r.forwardRuleConfigs = append(r.forwardRuleConfigs, forwardCfg)
-		natCfg := buildExitNATConfig(routeInfo, overlayCIDR)
-		if err := r.network.ApplyNAT(ctx, *natCfg); err != nil {
-			return err
-		}
-		r.natConfigs = append(r.natConfigs, *natCfg)
-		return nil
 	}
 	for _, tunnelCfg := range tunnelConfigs {
 		if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil {
@@ -765,23 +751,6 @@ func sameNATConfigSets(left, right []platform.NATConfig) bool {
 	return true
 }
 
-func overlayCIDRFromRoutes(routes []model.RouteSpec) *net.IPNet {
-	for _, routeSpec := range routes {
-		if routeSpec.Via != "relay" || routeSpec.CIDR == "0.0.0.0/0" {
-			continue
-		}
-		_, cidr, err := net.ParseCIDR(routeSpec.CIDR)
-		if err == nil {
-			return cidr
-		}
-	}
-	_, cidr, err := net.ParseCIDR("10.10.0.0/24")
-	if err != nil {
-		return nil
-	}
-	return cidr
-}
-
 func defaultEgressProbeIP() net.IP {
 	return net.ParseIP("8.8.8.8")
 }
@@ -797,16 +766,6 @@ func buildExitNATConfig(routeInfo *platform.RouteInfo, overlayCIDR *net.IPNet) *
 		config.ToSource = append(net.IP(nil), routeInfo.PreferredSource...)
 	}
 	return config
-}
-
-func tunnelInterfaceName(cfgResp *model.ConfigResponse) string {
-	if cfgResp != nil && cfgResp.OverlayWireGuard != nil && strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName) != "" {
-		return strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName)
-	}
-	if cfgResp != nil && cfgResp.WireGuard != nil && strings.TrimSpace(cfgResp.WireGuard.InterfaceName) != "" {
-		return strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
-	}
-	return defaultInterfaceName
 }
 
 func peerConfigsFromModel(peers []model.WireGuardPeerConfig) []wg.PeerConfig {

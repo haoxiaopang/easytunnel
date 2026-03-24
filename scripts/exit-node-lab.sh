@@ -224,6 +224,25 @@ wait_for_file_value() {
   return 1
 }
 
+wait_for_block_value() {
+  local file_path=$1
+  local block_key=$2
+  local value_key=$3
+
+  for _ in $(seq 1 60); do
+    if [[ -f "$file_path" ]]; then
+      local value
+      value=$(sed -n "/\"${block_key}\"/,/^[[:space:]]*[}\]]/p" "$file_path" | grep -m1 "\"${value_key}\"" | sed -E 's/.*: *"?([^",}]+)"?.*/\1/' || true)
+      if [[ -n "$value" && "$value" != "null" ]]; then
+        printf '%s\n' "$value"
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 wait_for_config_version() {
   local file_path=$1
   local expected_version=$2
@@ -258,6 +277,10 @@ wait_for_command_match() {
   local ns_name=$1
   local command_text=$2
   local pattern=$3
+
+  if [[ "$pattern" == "--" ]]; then
+    pattern=$4
+  fi
 
   for _ in $(seq 1 40); do
     if ip netns exec "$ns_name" bash -lc "$command_text" | grep -Eq -- "$pattern"; then
@@ -418,9 +441,18 @@ if [[ "$SELECTED_EXIT" != "$NODE_B_ID" ]]; then
   exit 1
 fi
 
-log "验证 node-a 的公网目的流量已经默认走 easytunnel0"
-wait_for_command_match "$NS_A" "ip route get 8.8.8.8" 'dev easytunnel0' || {
-  log "node-a 到公网地址的路由未切到 easytunnel0"
+NODE_A_EXIT_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-a-state.json" selected_exit_tunnel interface_name) || {
+  log "node-a 未收到 selected_exit_tunnel.interface_name"
+  exit 1
+}
+NODE_B_HOSTED_TUN_IF=$(wait_for_block_value "$LAB_DIR/node-b-state.json" hosted_exit_tunnels interface_name) || {
+  log "node-b 未收到 hosted_exit_tunnels.interface_name"
+  exit 1
+}
+
+log "验证 node-a 的公网默认路由已经切到 selected-exit tunnel"
+wait_for_command_match "$NS_A" "ip route get 8.8.8.8" "dev ${NODE_A_EXIT_TUN_IF}" || {
+  log "node-a 到公网地址的路由未切到 ${NODE_A_EXIT_TUN_IF}"
   exit 1
 }
 
@@ -436,22 +468,17 @@ wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" '^1$' || {
   exit 1
 }
 
-log "验证 node-b 已写入 FORWARD 放行规则"
-wait_for_command_match "$NS_B" "iptables -S FORWARD" "^-A FORWARD -s 10\\.10\\.0\\.0/24 -i easytunnel0 -o ${VETH_B_WAN_NS} -j ACCEPT$" || {
+log "验证 node-b 已写入 hosted-exit tunnel 的 FORWARD 放行规则"
+wait_for_command_match "$NS_B" "iptables -S FORWARD" -- "-A FORWARD .*${NODE_B_HOSTED_TUN_IF}" || {
   ip netns exec "$NS_B" iptables -S FORWARD || true
-  log "node-b 未检测到出口方向 FORWARD 规则"
-  exit 1
-}
-wait_for_command_match "$NS_B" "iptables -S FORWARD" "^-A FORWARD -d 10\\.10\\.0\\.0/24 -i ${VETH_B_WAN_NS} -o easytunnel0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT$" || {
-  ip netns exec "$NS_B" iptables -S FORWARD || true
-  log "node-b 未检测到回流方向 FORWARD 规则"
+  log "node-b 未检测到 ${NODE_B_HOSTED_TUN_IF} 的 FORWARD 规则"
   exit 1
 }
 
 log "验证 node-b 已写入 NAT 规则"
-wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" "^-A POSTROUTING -s 10\\.10\\.0\\.0/24 -o ${VETH_B_WAN_NS} -j SNAT --to-source ${NODE_B_WAN_IP}$|^-A POSTROUTING -s 10\\.10\\.0\\.0/24 -o ${VETH_B_WAN_NS} -j MASQUERADE$" || {
+wait_for_command_match "$NS_B" "iptables -t nat -S POSTROUTING" -- "(SNAT --to-source ${NODE_B_WAN_IP}|MASQUERADE)" || {
   ip netns exec "$NS_B" iptables -t nat -S POSTROUTING || true
-  log "node-b 未检测到覆盖网 NAT 规则"
+  log "node-b 未检测到 hosted-exit tunnel NAT 规则"
   exit 1
 }
 

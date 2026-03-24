@@ -17,11 +17,12 @@ func (m *ExitRelayPool) Sync(ctx context.Context, overlay *OverlayRelayManager) 
 		return fmt.Errorf("load exit relay plans: %w", err)
 	}
 	m.syncInstances(plans)
-	if m.useSingleExitCompatibilityPath() {
-		m.closeAllInstances()
-		return m.syncSingleExitCompatibilityPath(ctx, overlay)
+	peers, err := m.store.RelayBasePeers()
+	if err != nil {
+		return fmt.Errorf("load relay peers: %w", err)
 	}
-	return m.syncExperimentalMultiExitPath(ctx, overlay)
+	m.markInstancesReady()
+	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), nil)
 }
 
 func (m *ExitRelayPool) syncSingleExitCompatibilityPath(ctx context.Context, overlay *OverlayRelayManager) error {

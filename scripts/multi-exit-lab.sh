@@ -340,6 +340,10 @@ wait_for_command_match() {
 	local command_text=$2
 	local pattern=$3
 
+	if [[ "$pattern" == "--" ]]; then
+		pattern=$4
+	fi
+
 	for _ in $(seq 1 40); do
 		if ip netns exec "$ns_name" bash -lc "$command_text" | grep -Eq -- "$pattern"; then
 			return 0

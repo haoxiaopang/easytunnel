@@ -148,7 +148,7 @@ type HostedExitTunnel struct {
 2. `selected_exit_tunnel`：只发给启用了 exit 的 client。
 3. `hosted_exit_tunnels`：只发给被选中的 exit 节点。
 
-旧的 `selected_exit_attachment` 与 `hosted_exit_attachments` 仍可能在模型里保留一段时间，用于过渡兼容或代码清理，但它们不再是当前多出口主设计的一部分。
+旧的 `selected_exit_attachment` 与 `hosted_exit_attachments` 已经从当前主模型和主流程中移除；它们只属于历史设计，不再是当前多出口主设计的一部分。
 
 ## 7. 为什么这条路线更合理
 
@@ -164,10 +164,10 @@ type HostedExitTunnel struct {
 
 截至当前代码状态：
 
-1. 单出口稳定路径仍然保留，并且 `scripts/exit-node-lab.sh` 可以通过。
-2. 多出口实验已经开始从“双层 WG attachment”切换到“overlay + IP tunnel”。
-3. overlay 链路和 client 到 selected exit 的 overlay 可达性已经可以单独验证。
-4. 多出口真实 HTTP 出网仍处于联调中，当前重点是把 client 默认路由、selected tunnel 和 exit 侧 NAT/FORWARD 完全对齐。
+1. 单出口稳定路径仍然保留，并且 `scripts/exit-node-lab.sh` 已重新验证通过。
+2. 多出口实现已经完成从“双层 WG attachment”到“overlay + IP tunnel”的切换。
+3. `scripts/multi-exit-lab.sh` 已经可以验证 overlay 连通性、selected exit overlay 可达性、默认路由切换、exit 侧 NAT/FORWARD，以及两个不同出口的真实 HTTP 出网。
+4. server 侧历史 experimental per-exit WG relay、监听 namespace 和实验策略路由过渡层已经从主实现中删除。
 
 因此，当前文档结论应当明确为：
 
@@ -179,11 +179,11 @@ type HostedExitTunnel struct {
 
 后续实现建议按下面顺序推进：
 
-1. 彻底删除 server 侧实验 per-exit WG relay、监听端口和实验策略路由。
-2. 控制面只保留 `selected_exit_tunnel` 与 `hosted_exit_tunnels` 的对等参数下发。
-3. client 侧确保默认路由真正切到 selected tunnel，而不是只创建 tunnel 接口。
-4. exit 侧确保每条 hosted tunnel 都落到对应的 FORWARD/NAT 规则。
-5. 更新多出口实验脚本，验证两类结果：
+1. 继续收敛控制面与 agent 内部的历史兼容命名，减少维护成本。
+2. 控制面继续以 `selected_exit_tunnel` 与 `hosted_exit_tunnels` 为唯一的多出口参数下发语义。
+3. 补齐 shutdown 回滚、异常恢复和持久化恢复，尤其是 tunnel、默认路由与 NAT/FORWARD 的恢复一致性。
+4. 继续扩展多出口实验脚本和回归验证，覆盖更多异常路径与恢复路径。
+5. 验证两类结果持续成立：
    - client 到 selected exit 的 overlay 可达性
    - client 经不同 exit 的真实公网出网源地址
 

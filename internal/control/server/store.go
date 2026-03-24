@@ -292,20 +292,11 @@ func (s *Store) CurrentConfig(nodeID string, currentVersion int64) (*model.Confi
 	if err != nil {
 		return nil, false, err
 	}
-	plans, err := s.ExitRelayPlans()
-	if err != nil {
-		return nil, false, err
-	}
-	useDirectExitTunnel := len(plans) > 1
 	routes := []model.RouteSpec{{CIDR: s.cfg.NetworkCIDR, Via: "relay"}}
 	if enabled && selectedExit != "" {
-		defaultVia := "relay"
-		if useDirectExitTunnel {
-			defaultVia = "selected-exit"
-		}
 		routes = append(routes,
 			model.RouteSpec{CIDR: hostCIDRFromEndpoint(s.cfg.RelayEndpoint), Via: "physical", KeepAlive: true},
-			model.RouteSpec{CIDR: "0.0.0.0/0", Via: defaultVia},
+			model.RouteSpec{CIDR: "0.0.0.0/0", Via: "selected-exit"},
 		)
 	}
 	overlayWGConfig := s.buildConfigWireGuardConfig(routes)
