@@ -22,55 +22,7 @@ func (m *ExitRelayPool) Sync(ctx context.Context, overlay *OverlayRelayManager) 
 		return fmt.Errorf("load relay peers: %w", err)
 	}
 	m.markInstancesReady()
-	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), nil)
-}
-
-func (m *ExitRelayPool) syncSingleExitCompatibilityPath(ctx context.Context, overlay *OverlayRelayManager) error {
-	return m.syncRelayState(ctx, overlay, m.store.RelayPeers)
-}
-
-func (m *ExitRelayPool) syncExperimentalMultiExitPath(ctx context.Context, overlay *OverlayRelayManager) error {
-	m.closeAllInstances()
-	peers, err := m.store.RelayBasePeers()
-	if err != nil {
-		return fmt.Errorf("load relay peers: %w", err)
-	}
-	m.markInstancesReady()
-	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), nil)
-}
-
-func (m *ExitRelayPool) syncRelayState(ctx context.Context, overlay *OverlayRelayManager, loadPeers func() ([]RelayPeer, error)) error {
-	peers, err := loadPeers()
-	if err != nil {
-		return fmt.Errorf("load relay peers: %w", err)
-	}
-	selections, err := m.store.RelayExitSelections()
-	if err != nil {
-		return fmt.Errorf("load relay exit selections: %w", err)
-	}
-	desiredExitRoutes, err := m.buildDesiredExitRoutes(selections)
-	if err != nil {
-		return err
-	}
-	m.markInstancesReady()
-	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), desiredExitRoutes)
-}
-
-func (m *ExitRelayPool) useSingleExitCompatibilityPath() bool {
-	return m.instanceCount() <= 1
-}
-
-func (m *ExitRelayPool) useExperimentalMultiExitPath() bool {
-	return !m.useSingleExitCompatibilityPath()
-}
-
-func (m *ExitRelayPool) applySafeRelayState(ctx context.Context, overlay *OverlayRelayManager) error {
-	peers, err := m.store.RelayBasePeers()
-	if err != nil {
-		return fmt.Errorf("load relay safe peers: %w", err)
-	}
-	m.markAllInstancesPhase("safe-baseline")
-	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers), nil)
+	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers))
 }
 
 func relayPeerConfigs(peers []RelayPeer) []wg.PeerConfig {
@@ -94,14 +46,13 @@ func (m *ExitRelayPool) setMode(mode, reason string) {
 }
 
 func (m *ExitRelayPool) appliedRouteCount() int {
-	return len(m.appliedExitRoutes)
+	return 0
 }
 
 func (m *ExitRelayPool) ResetMode() {
 	m.closeAllInstances()
 	m.mode = relayModeNormal
 	m.modeReason = ""
-	m.appliedExitRoutes = nil
 	m.instances = make(map[string]*ExitRelayInstance)
 }
 
@@ -200,9 +151,8 @@ func (m *ExitRelayPool) closeAllInstances() {
 	}
 }
 
-func (m *ExitRelayPool) applyDesiredState(ctx context.Context, overlay *OverlayRelayManager, wgPeers []wg.PeerConfig, desiredExitRoutes []relayExitRoute) error {
+func (m *ExitRelayPool) applyDesiredState(ctx context.Context, overlay *OverlayRelayManager, wgPeers []wg.PeerConfig) error {
 	previousPeers := clonePeerConfigs(overlay.appliedPeers)
-	previousExitRoutes := cloneExitRoutes(m.appliedExitRoutes)
 	if err := overlay.applyPeerConfig(wgPeers); err != nil {
 		return fmt.Errorf("apply relay peer config: %w", err)
 	}
@@ -213,18 +163,11 @@ func (m *ExitRelayPool) applyDesiredState(ctx context.Context, overlay *OverlayR
 		overlay.appliedPeers = previousPeers
 		return err
 	}
-	if err := m.replaceExitRoutes(overlay, desiredExitRoutes); err != nil {
-		rollbackErr := m.rollbackSync(overlay, previousPeers, previousExitRoutes)
-		if rollbackErr != nil {
-			return fmt.Errorf("sync relay exit routes: %w (rollback failed: %v)", err, rollbackErr)
-		}
-		return fmt.Errorf("sync relay exit routes: %w", err)
-	}
 	overlay.appliedPeers = clonePeerConfigs(wgPeers)
 	return nil
 }
 
-func (m *ExitRelayPool) rollbackSync(overlay *OverlayRelayManager, previousPeers []wg.PeerConfig, previousExitRoutes []relayExitRoute) error {
+func (m *ExitRelayPool) rollbackSync(overlay *OverlayRelayManager, previousPeers []wg.PeerConfig) error {
 	if err := overlay.applyPeerConfig(previousPeers); err != nil {
 		return fmt.Errorf("restore relay peers: %w", err)
 	}
@@ -232,22 +175,7 @@ func (m *ExitRelayPool) rollbackSync(overlay *OverlayRelayManager, previousPeers
 	if err := overlay.setRelayAddress(context.Background()); err != nil {
 		return fmt.Errorf("restore relay address: %w", err)
 	}
-	if err := m.ClearManagedExitRoutes(); err != nil {
-		return fmt.Errorf("clear relay routes before restore: %w", err)
-	}
-	if err := m.restoreExitRoutes(overlay, previousExitRoutes); err != nil {
-		return fmt.Errorf("restore relay exit routes: %w", err)
-	}
 	return nil
-}
-
-func cloneExitRoutes(routes []relayExitRoute) []relayExitRoute {
-	if len(routes) == 0 {
-		return nil
-	}
-	cloned := make([]relayExitRoute, len(routes))
-	copy(cloned, routes)
-	return cloned
 }
 
 func clonePeerConfigs(peers []wg.PeerConfig) []wg.PeerConfig {

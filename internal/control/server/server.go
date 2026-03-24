@@ -257,7 +257,7 @@ func statusCodeForControlError(err error) int {
 		return http.StatusOK
 	case errors.Is(err, sql.ErrNoRows), errors.Is(err, ErrExitNodeNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, ErrNodeAlreadyExists), errors.Is(err, ErrExitNodeConflict):
+	case errors.Is(err, ErrNodeAlreadyExists):
 		return http.StatusConflict
 	case errors.Is(err, ErrInvalidBootstrapToken), errors.Is(err, ErrInvalidRole), errors.Is(err, ErrInvalidPlatform), errors.Is(err, ErrUnsupportedPlatformRole):
 		return http.StatusBadRequest

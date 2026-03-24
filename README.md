@@ -135,12 +135,9 @@ server 侧 relay 管理入口，负责 overlay relay 状态同步与 direct-tunn
 Linux 下的基础 overlay relay 设备管理。
 
 9. [internal/control/server/relay_exit_pool_linux.go](internal/control/server/relay_exit_pool_linux.go)
-单出口兼容路径与多出口 direct-tunnel 配置阶段的 server 侧同步编排。
+基于基础 overlay relay 的 server 侧同步编排，以及 direct-tunnel 相关运行态准备。
 
-10. [internal/control/server/relay_exit_routes_linux.go](internal/control/server/relay_exit_routes_linux.go)
-server 侧单出口兼容路由的安装、恢复与清理。
-
-11. [internal/model/types.go](internal/model/types.go)
+10. [internal/model/types.go](internal/model/types.go)
 控制面和 agent 共用的数据模型，包括 `overlay_wireguard`、`selected_exit_tunnel`、`hosted_exit_tunnels` 等结构。
 
 12. [internal/platform/platform.go](internal/platform/platform.go)
@@ -454,7 +451,7 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 - [x] 让 route manager 按顺序应用默认路由切换，并为 relay 公网地址保留 physical 路由基础
 - [x] 提供 Linux 出口节点真实出网验证脚本，用于验证 overlay 互通、出口节点选择、默认路由切换、NAT 和真实 HTTP 出网路径
 - [x] 为默认路由切换和 exit 清理补充最小异常恢复与幂等控制
-- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与单出口兼容路由
+- [x] 让服务端运行最小 WireGuard 中继面，并在启动、注册和出口切换时同步 relay peer 与 direct-tunnel 相关配置
 
 ### 一期剩余工作
 

@@ -4,7 +4,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -27,10 +26,7 @@ type RelayManager struct {
 	closed   bool
 }
 
-const (
-	relayModeNormal   = "normal"
-	relayModeSafeBase = "safe-baseline"
-)
+const relayModeNormal = "normal"
 
 type RelayStatus struct {
 	Mode              string `json:"mode"`
@@ -51,12 +47,11 @@ type OverlayRelayManager struct {
 }
 
 type ExitRelayPool struct {
-	cfg               *config.ServerConfig
-	store             *Store
-	appliedExitRoutes []relayExitRoute
-	instances         map[string]*ExitRelayInstance
-	mode              string
-	modeReason        string
+	cfg        *config.ServerConfig
+	store      *Store
+	instances  map[string]*ExitRelayInstance
+	mode       string
+	modeReason string
 }
 
 type ExitRelayInstance struct {
@@ -106,9 +101,6 @@ func (m *RelayManager) Start(ctx context.Context) error {
 		return fmt.Errorf("start overlay relay: %w", err)
 	}
 	if err := m.syncLocked(ctx); err != nil {
-		if errors.Is(err, ErrExitNodeConflict) {
-			return nil
-		}
 		rollbackErr := m.rollbackStartLocked(ctx)
 		if rollbackErr != nil {
 			return fmt.Errorf("start relay sync: %w (rollback failed: %v)", err, rollbackErr)
@@ -137,13 +129,7 @@ func (m *RelayManager) Close() error {
 		return nil
 	}
 	m.closed = true
-	var closeErr error
-	if err := m.exitPool.ClearManagedExitRoutes(); err != nil {
-		closeErr = err
-	}
-	if err := m.overlay.Close(); err != nil && closeErr == nil {
-		closeErr = err
-	}
+	closeErr := m.overlay.Close()
 	m.exitPool.ResetMode()
 	return closeErr
 }
@@ -264,13 +250,7 @@ func clientCIDRNetwork(cidr string) string {
 }
 
 func (m *RelayManager) rollbackStartLocked(ctx context.Context) error {
-	var firstErr error
-	if err := m.exitPool.ClearManagedExitRoutes(); err != nil {
-		firstErr = err
-	}
-	if err := m.overlay.RollbackStart(ctx); err != nil && firstErr == nil {
-		firstErr = err
-	}
+	firstErr := m.overlay.RollbackStart(ctx)
 	m.exitPool.ResetMode()
 	return firstErr
 }
@@ -280,7 +260,7 @@ func (m *RelayManager) syncLocked(ctx context.Context) error {
 		return err
 	}
 	if m.exitPool.mode != relayModeNormal || m.exitPool.modeReason != "" {
-		log.Printf("relay resumed normal mode: peers=%d exit-routes=%d", len(m.overlay.appliedPeers), m.exitPool.appliedRouteCount())
+		log.Printf("relay resumed normal mode: peers=%d", len(m.overlay.appliedPeers))
 	}
 	m.exitPool.setMode(relayModeNormal, "")
 	return nil

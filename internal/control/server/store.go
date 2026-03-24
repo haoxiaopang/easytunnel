@@ -20,7 +20,6 @@ var (
 	ErrInvalidPlatform         = errors.New("invalid platform")
 	ErrUnsupportedPlatformRole = errors.New("unsupported platform and role combination")
 	ErrExitNodeNotFound        = errors.New("selected exit node not found")
-	ErrExitNodeConflict        = errors.New("multiple different exit nodes are not supported by the current single-relay model")
 )
 
 type Store struct {
@@ -35,12 +34,6 @@ type RelayPeer struct {
 	WireGuardPublicKey string
 	VirtualIP          string
 	AllowedIPs         []string
-}
-
-type RelayExitSelection struct {
-	ClientNodeID    string
-	ClientVirtualIP string
-	ExitNodeID      string
 }
 
 type ExitRelayClient struct {
@@ -378,22 +371,11 @@ func (s *Store) SetExitNode(nodeID string, req model.ExitNodeSelectionRequest) (
 	return &model.ExitNodeSelectionResponse{SelectedExitNodeID: req.ExitNodeID, Enabled: true, ConfigVersion: version}, nil
 }
 
-func (s *Store) RelayPeers() ([]RelayPeer, error) {
-	plans, err := s.ExitRelayPlans()
-	if err != nil {
-		return nil, err
-	}
-	if len(plans) != 1 {
-		return s.relayPeersForActiveExitNodes(nil)
-	}
-	return s.relayPeersForActiveExitNodes(map[string]struct{}{plans[0].ExitNodeID: {}})
-}
-
 func (s *Store) RelayBasePeers() ([]RelayPeer, error) {
-	return s.relayPeersForActiveExitNodes(nil)
+	return s.relayPeers()
 }
 
-func (s *Store) relayPeersForActiveExitNodes(activeExitNodes map[string]struct{}) ([]RelayPeer, error) {
+func (s *Store) relayPeers() ([]RelayPeer, error) {
 	rows, err := s.db.Query(`
 SELECT id, wg_public_key, virtual_ip
 FROM nodes
@@ -411,53 +393,9 @@ ORDER BY name ASC
 			return nil, err
 		}
 		peer.AllowedIPs = []string{peer.VirtualIP + "/32"}
-		if activeExitNodes != nil {
-			if _, ok := activeExitNodes[peer.NodeID]; ok {
-				peer.AllowedIPs = append(peer.AllowedIPs, "0.0.0.0/1", "128.0.0.0/1")
-			}
-		}
 		peers = append(peers, peer)
 	}
 	return peers, rows.Err()
-}
-
-func (s *Store) RelayExitSelections() ([]RelayExitSelection, error) {
-	plans, err := s.ExitRelayPlans()
-	if err != nil {
-		return nil, err
-	}
-	if len(plans) == 0 {
-		return nil, nil
-	}
-
-	total := 0
-	for _, plan := range plans {
-		total += len(plan.AttachedClients)
-	}
-	selections := make([]RelayExitSelection, 0, total)
-	for _, plan := range plans {
-		for _, client := range plan.AttachedClients {
-			selections = append(selections, RelayExitSelection{
-				ClientNodeID:    client.NodeID,
-				ClientVirtualIP: client.VirtualIP,
-				ExitNodeID:      plan.ExitNodeID,
-			})
-		}
-	}
-	return selections, nil
-}
-
-func (s *Store) activeExitNodes() (map[string]struct{}, error) {
-	plans, err := s.ExitRelayPlans()
-	if err != nil {
-		return nil, err
-	}
-
-	active := make(map[string]struct{})
-	for _, plan := range plans {
-		active[plan.ExitNodeID] = struct{}{}
-	}
-	return active, nil
 }
 
 func (s *Store) ExitRelayPlans() ([]ExitRelayPlan, error) {
