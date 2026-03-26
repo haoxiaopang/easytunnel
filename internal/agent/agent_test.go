@@ -1,11 +1,19 @@
 package agent
 
 import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"easytunnel/internal/config"
+	controlclient "easytunnel/internal/control/client"
 	"easytunnel/internal/model"
+	"easytunnel/internal/platform"
 	"easytunnel/internal/route"
 	"easytunnel/internal/state"
 )
@@ -126,3 +134,169 @@ func TestStatusReportFormatTextSummarizesPersistedState(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerDownClearsRegistrationAndRuntimeStateOnSuccessfulUnregister(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Fatalf("unexpected method: %s", r.Method)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	fakeNetwork := &fakeNetworkManager{}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store := state.New(statePath)
+	localState := &state.LocalState{
+		NodeID:             "node-id-a",
+		AuthToken:          "token-a",
+		VirtualIP:          "10.10.0.11",
+		RegisteredNodeName: "node-a",
+		RegisteredRole:     "client",
+		RegisteredPlatform: "linux",
+		LastReceivedConfig: &model.ConfigResponse{
+			Version:          7,
+			OverlayWireGuard: &model.WireGuardConfig{InterfaceName: "easytunnel0"},
+		},
+		DNSSnapshot: &state.PersistedDNSConfig{Mode: "override", Servers: []string{"1.1.1.1"}},
+		RouteSnapshot: &route.PersistedSnapshot{
+			InterfaceName:     "easytunnel0",
+			ExitInterfaceName: "ett0",
+			ExitGateway:       "100.96.0.2",
+			AppliedRoutes:     []route.PersistedRoute{{CIDR: "0.0.0.0/0", Interface: "ett0", Gateway: "100.96.0.2"}},
+		},
+		ExitServiceSnapshot: &state.PersistedExitServiceSnapshot{
+			SelectedExitTunnelConfigs: []state.PersistedIPTunnelConfig{{Name: "ett0", Local: "10.10.0.11", Remote: "10.10.0.10", AddressCIDR: "100.96.0.1/30"}},
+		},
+	}
+	if err := store.Save(localState); err != nil {
+		t.Fatalf("save initial state: %v", err)
+	}
+
+	runner := &Runner{
+		cfg:     &config.ClientConfig{ControlURL: server.URL, Platform: "linux", StatePath: statePath},
+		store:   store,
+		client:  controlclient.New(server.URL),
+		network: fakeNetwork,
+		routes:  route.New(fakeNetwork, defaultInterfaceName),
+		state:   StateIdle,
+	}
+
+	if err := runner.Down(context.Background()); err != nil {
+		t.Fatalf("runner down: %v", err)
+	}
+
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatalf("load saved state: %v", err)
+	}
+	if saved.NodeID != "" || saved.AuthToken != "" || saved.VirtualIP != "" {
+		t.Fatalf("expected registration state cleared, got %+v", saved)
+	}
+	if saved.LastReceivedConfig != nil || saved.RouteSnapshot != nil || saved.DNSSnapshot != nil || saved.ExitServiceSnapshot != nil {
+		t.Fatalf("expected runtime snapshots cleared, got %+v", saved)
+	}
+	if !fakeNetwork.restoreDNSCalled {
+		t.Fatalf("expected RestoreDNS to be called")
+	}
+	if len(fakeNetwork.removedInterfaces) == 0 || fakeNetwork.removedInterfaces[0] != "easytunnel0" {
+		t.Fatalf("expected overlay interface removal, got %+v", fakeNetwork.removedInterfaces)
+	}
+	if len(fakeNetwork.removedTunnels) != 1 || fakeNetwork.removedTunnels[0] != "ett0" {
+		t.Fatalf("expected selected tunnel removal, got %+v", fakeNetwork.removedTunnels)
+	}
+}
+
+func TestRunnerDownPreservesRegistrationWhenUnregisterFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"boom"}`))
+	}))
+	defer server.Close()
+
+	fakeNetwork := &fakeNetworkManager{}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store := state.New(statePath)
+	localState := &state.LocalState{
+		NodeID:        "node-id-a",
+		AuthToken:     "token-a",
+		VirtualIP:     "10.10.0.11",
+		RouteSnapshot: &route.PersistedSnapshot{InterfaceName: "easytunnel0", AppliedRoutes: []route.PersistedRoute{{CIDR: "10.10.0.0/24", Interface: "easytunnel0"}}},
+	}
+	if err := store.Save(localState); err != nil {
+		t.Fatalf("save initial state: %v", err)
+	}
+
+	runner := &Runner{
+		cfg:     &config.ClientConfig{ControlURL: server.URL, Platform: "linux", StatePath: statePath},
+		store:   store,
+		client:  controlclient.New(server.URL),
+		network: fakeNetwork,
+		routes:  route.New(fakeNetwork, defaultInterfaceName),
+		state:   StateIdle,
+	}
+
+	err := runner.Down(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "unregister node") {
+		t.Fatalf("expected unregister error, got %v", err)
+	}
+
+	saved, loadErr := store.Load()
+	if loadErr != nil {
+		t.Fatalf("load saved state: %v", loadErr)
+	}
+	if saved.NodeID != "node-id-a" || saved.AuthToken != "token-a" {
+		t.Fatalf("expected registration state preserved, got %+v", saved)
+	}
+	if saved.RouteSnapshot != nil || saved.DNSSnapshot != nil || saved.ExitServiceSnapshot != nil {
+		t.Fatalf("expected runtime snapshots cleared after cleanup, got %+v", saved)
+	}
+}
+
+type fakeNetworkManager struct {
+	removedInterfaces []string
+	removedTunnels    []string
+	restoreDNSCalled  bool
+}
+
+func (f *fakeNetworkManager) Initialize(context.Context) error { return nil }
+func (f *fakeNetworkManager) CreateTUN(context.Context, platform.TUNConfig) error {
+	return nil
+}
+func (f *fakeNetworkManager) RemoveInterface(_ context.Context, name string) error {
+	f.removedInterfaces = append(f.removedInterfaces, name)
+	return nil
+}
+func (f *fakeNetworkManager) SetInterfaceAddress(context.Context, string, net.IP, int) error {
+	return nil
+}
+func (f *fakeNetworkManager) InstallRoute(context.Context, platform.Route) error { return nil }
+func (f *fakeNetworkManager) RemoveRoute(context.Context, platform.Route) error  { return nil }
+func (f *fakeNetworkManager) LookupRoute(context.Context, net.IP) (*platform.RouteInfo, error) {
+	return nil, fmt.Errorf("not implemented")
+}
+func (f *fakeNetworkManager) ApplyDNS(context.Context, platform.DNSConfig) error { return nil }
+func (f *fakeNetworkManager) RestoreDNS(context.Context) error {
+	f.restoreDNSCalled = true
+	return nil
+}
+func (f *fakeNetworkManager) ForwardingEnabled(context.Context) (bool, error) { return false, nil }
+func (f *fakeNetworkManager) EnableForwarding(context.Context) error          { return nil }
+func (f *fakeNetworkManager) DisableForwarding(context.Context) error         { return nil }
+func (f *fakeNetworkManager) ApplyForwardRules(context.Context, platform.ForwardRuleConfig) error {
+	return nil
+}
+func (f *fakeNetworkManager) RemoveForwardRules(context.Context, platform.ForwardRuleConfig) error {
+	return nil
+}
+func (f *fakeNetworkManager) ApplyNAT(context.Context, platform.NATConfig) error  { return nil }
+func (f *fakeNetworkManager) RemoveNAT(context.Context, platform.NATConfig) error { return nil }
+func (f *fakeNetworkManager) EnsureIPTunnel(context.Context, platform.IPTunnelConfig) error {
+	return nil
+}
+func (f *fakeNetworkManager) RemoveIPTunnel(_ context.Context, name string) error {
+	f.removedTunnels = append(f.removedTunnels, name)
+	return nil
+}
+func (f *fakeNetworkManager) Close() error { return nil }

@@ -46,7 +46,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 已完成的部分：
 
 1. Go 模块和基础工程结构已经建立。
-2. CLI 入口已经建立，包含 `server`、`agent up`、`agent status`、`genkey` 子命令。
+2. CLI 入口已经建立，包含 `server`、`agent up`、`agent status`、`agent down`、`genkey` 子命令。
 3. 服务端配置和客户端配置解析已经实现。
 4. 节点、注册、心跳、配置同步、出口节点切换等核心数据模型已经定义。
 5. SQLite 持久化已经接入，支持节点注册、心跳状态、配置版本和出口节点选择。
@@ -112,7 +112,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 当前仓库的主要目录和职责如下：
 
 1. [cmd/easytunnel/main.go](cmd/easytunnel/main.go)
-CLI 入口，负责 `server`、`agent up`、`agent status`、`genkey` 等子命令分发。
+CLI 入口，负责 `server`、`agent up`、`agent status`、`agent down`、`genkey` 等子命令分发。
 
 2. [internal/agent/agent.go](internal/agent/agent.go)
 agent 主流程，负责注册、拉配置、心跳、本地状态保存，以及 overlay WireGuard、selected-exit tunnel、DNS、exit NAT/FORWARD 的应用与回滚。
@@ -174,16 +174,19 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 22. [scripts/shutdown-cleanup-lab.sh](scripts/shutdown-cleanup-lab.sh)
 验证正常 shutdown 路径下 client/exit 双侧 route、selected/hosted tunnel、overlay TUN、FORWARD/NAT、forwarding 与本地 state 清理。
 
-23. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
+23. [scripts/agent-down-lab.sh](scripts/agent-down-lab.sh)
+验证 agent 异常退出留下残留后，执行 `agent down` 能否主动清理本地运行态并完成注销。
+
+24. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
 验证同一个节点先注册为 client，再改为 exit 并修改 node_name 后，无需删库即可重新注册。
 
-24. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
+25. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
 验证 server 异常退出后，relay 接口残留或同名残留接口存在时，重启能否自动清理并恢复 relay 服务。
 
-24. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+26. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
 当前多出口架构设计文档。
 
-25. [configs/real-env](configs/real-env)
+27. [configs/real-env](configs/real-env)
 真实环境配置样例目录。
 
 ## 控制面 API
@@ -327,6 +330,15 @@ go run ./cmd/easytunnel agent status -config client.yaml
 
 这个命令只读取本地配置和 state 文件，不依赖控制面在线；适合排查当前节点已注册身份、最近一次收到/应用的配置版本、selected exit、以及 route/DNS/exit service 恢复快照是否仍有残留。
 
+### 8. 主动下线并清理本地状态
+
+```bash
+go run ./cmd/easytunnel agent down -config client.yaml
+```
+
+这个命令会尝试主动向控制面注销当前节点，并复用现有 cleanup 路径清理本地 route、DNS、selected/hosted tunnel、overlay TUN、FORWARD/NAT 等运行态残留。
+如果控制面注销失败，命令仍会继续清理本地运行态，但会保留本地注册身份，便于后续恢复或重试。
+
 当前 agent 会执行这些动作：
 
 1. 加载本地 state
@@ -378,7 +390,7 @@ go run ./cmd/easytunnel agent status -config client.yaml
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/shutdown-cleanup-lab.sh` 可用于验证正常 shutdown 路径下 client/exit 双侧 route、TUN、FORWARD/NAT 与本地 state 清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/shutdown-cleanup-lab.sh` 可用于验证正常 shutdown 路径下 client/exit 双侧 route、TUN、FORWARD/NAT 与本地 state 清理，`scripts/agent-down-lab.sh` 可用于验证残留现场下 `agent down` 的主动下线清理与注销，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
 
 ## 出口节点脚本
 
@@ -465,6 +477,23 @@ sudo bash scripts/exit-recovery-lab.sh
 
 ```bash
 sudo bash scripts/shutdown-cleanup-lab.sh
+```
+
+仓库还提供一个 `agent down` 主动下线验证脚本：[scripts/agent-down-lab.sh](scripts/agent-down-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 先建立单出口真实出网路径，并确认 client 与 exit 两侧都已经写出运行时恢复快照。
+2. 直接杀掉 client agent 和 exit agent，模拟需要 `agent down` 接管清理的残留现场。
+3. 验证异常退出后，client 侧 selected-exit tunnel、exit 侧 hosted-exit tunnel、overlay TUN、FORWARD、NAT 和 forwarding 状态仍残留在系统里。
+4. 在控制面仍然可达的情况下，分别执行 client 与 exit 的 `agent down`。
+5. 验证 `agent down` 会清理 client 侧 selected-exit tunnel、exit 侧 hosted-exit tunnel、双侧 overlay TUN、FORWARD、NAT，并把 `ip_forward` 恢复到启动前原值。
+6. 验证 client 和 exit 两侧本地 state 中的注册身份与运行时恢复快照都被清空，且服务端数据库中的节点记录已被删除。
+
+运行方式：
+
+```bash
+sudo bash scripts/agent-down-lab.sh
 ```
 
 仓库还提供一个节点重注册验证脚本：[scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
@@ -561,13 +590,14 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 	当前本地 state 已新增 DNS snapshot，并继续持久化 exit 服务恢复信息；agent 启动时会在存在 route snapshot、exit service snapshot 或 DNS snapshot 时触发恢复清理。
 - [x] 实现 `status` 或类似调试命令，方便查看本地节点状态
 	当前已提供 `agent status -config client.yaml`，直接读取本地配置和 state 文件，输出节点身份、配置版本、selected exit，以及 route/DNS/exit service 恢复快照摘要；该命令不依赖控制面在线。
-- [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
+- [x] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
+	当前已提供 `agent down -config client.yaml`；该命令会尝试主动注销当前节点，并清理本地 route/DNS/tunnel/NAT/FORWARD 等运行态。若控制面不可达或注销失败，则保留注册身份，只清理本地运行态。
+- [ ] 支持 Linux 上以 systemd 方式运行
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入
 - [ ] 实现 Windows 覆盖网路由安装
 - [ ] 验证 Windows 普通客户端通过 Linux 出口节点访问公网
 - [ ] 补充 Windows 客户端验证清单
-- [ ] 支持 Linux 上以 systemd 方式运行
 - [ ] 支持 Windows 上以 service 方式运行
 - [ ] 将控制面现有节点状态枚举和心跳时间戳落实为状态老化逻辑，区分 healthy、unhealthy、stale
 - [ ] 在控制面当前全局递增 `config_version` 基础上补充更完整的配置版本和变更原因记录

@@ -70,7 +70,7 @@ func runServer(args []string) error {
 
 func runAgent(args []string) error {
 	if len(args) == 0 {
-		return errors.New("missing agent subcommand: use 'agent up'")
+		return errors.New("missing agent subcommand: use 'agent up', 'agent status' or 'agent down'")
 	}
 
 	switch args[0] {
@@ -103,6 +103,22 @@ func runAgent(args []string) error {
 		}
 		fmt.Print(report.FormatText())
 		return nil
+	case "down":
+		fs := flag.NewFlagSet("agent down", flag.ContinueOnError)
+		configPath := fs.String("config", "client.yaml", "path to client config")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+
+		cfg, err := config.LoadClientConfig(*configPath)
+		if err != nil {
+			return err
+		}
+
+		runner := agent.New(cfg)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runner.Down(ctx)
 	default:
 		return fmt.Errorf("unknown agent subcommand %q", args[0])
 	}
@@ -122,5 +138,5 @@ func runGenKey() error {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: easytunnel <server|agent|genkey> [args]")
-	fmt.Fprintln(os.Stderr, "       easytunnel agent <up|status> [args]")
+	fmt.Fprintln(os.Stderr, "       easytunnel agent <up|status|down> [args]")
 }
