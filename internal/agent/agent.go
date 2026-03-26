@@ -34,19 +34,20 @@ const (
 )
 
 type Runner struct {
-	cfg                *config.ClientConfig
-	store              *state.Store
-	client             *controlclient.Client
-	network            platform.NetworkManager
-	routes             *route.Manager
-	wgDevice           *wg.Device
-	state              State
-	lastConf           *model.ConfigResponse
-	tunnelReady        bool
-	forwardRuleConfigs []platform.ForwardRuleConfig
-	exitTunnelConfigs  []platform.IPTunnelConfig
-	natConfigs         []platform.NATConfig
-	forwardingManaged  bool
+	cfg                       *config.ClientConfig
+	store                     *state.Store
+	client                    *controlclient.Client
+	network                   platform.NetworkManager
+	routes                    *route.Manager
+	wgDevice                  *wg.Device
+	state                     State
+	lastConf                  *model.ConfigResponse
+	tunnelReady               bool
+	selectedExitTunnelConfigs []platform.IPTunnelConfig
+	forwardRuleConfigs        []platform.ForwardRuleConfig
+	hostedExitTunnelConfigs   []platform.IPTunnelConfig
+	natConfigs                []platform.NATConfig
+	forwardingManaged         bool
 }
 
 func New(cfg *config.ClientConfig) *Runner {
@@ -82,8 +83,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err := r.routes.Apply(context.Background(), nil); err != nil {
 			log.Printf("remove managed routes: %v", err)
 		}
-		if err := r.teardownExitServices(context.Background()); err != nil {
-			log.Printf("teardown exit services: %v", err)
+		if err := r.teardownSelectedExitTunnels(context.Background()); err != nil {
+			log.Printf("teardown selected exit tunnels: %v", err)
+		}
+		if err := r.teardownHostedExitServices(context.Background()); err != nil {
+			log.Printf("teardown hosted exit services: %v", err)
 		}
 		if localState != nil {
 			if err := persistRuntimeState(r.store, localState, r); err != nil {
@@ -109,12 +113,15 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.routes.PrepareRecovery(localState.RouteSnapshot); err != nil {
 		return fmt.Errorf("prepare route recovery: %w", err)
 	}
-	if err := r.loadPersistedExitServiceSnapshot(localState.ExitServiceSnapshot); err != nil {
-		return fmt.Errorf("prepare exit service recovery: %w", err)
+	if err := r.loadPersistedTunnelServiceSnapshotFromConfig(localState.ExitServiceSnapshot, localState.LastReceivedConfig); err != nil {
+		return fmt.Errorf("prepare tunnel service recovery: %w", err)
 	}
 	if localState.ExitServiceSnapshot != nil {
-		if err := r.teardownExitServices(ctx); err != nil {
-			return fmt.Errorf("teardown recovered exit services: %w", err)
+		if err := r.teardownSelectedExitTunnels(ctx); err != nil {
+			return fmt.Errorf("teardown recovered selected exit tunnels: %w", err)
+		}
+		if err := r.teardownHostedExitServices(ctx); err != nil {
+			return fmt.Errorf("teardown recovered hosted exit services: %w", err)
 		}
 		if err := persistRuntimeState(r.store, localState, r); err != nil {
 			return fmt.Errorf("save local state after exit service cleanup: %w", err)
@@ -385,7 +392,7 @@ func persistRuntimeState(store *state.Store, localState *state.LocalState, runne
 		return nil
 	}
 	localState.RouteSnapshot = runner.routes.PersistedSnapshot()
-	localState.ExitServiceSnapshot = runner.persistedExitServiceSnapshot()
+	localState.ExitServiceSnapshot = runner.persistedTunnelServiceSnapshot()
 	return store.Save(localState)
 }
 
@@ -394,11 +401,12 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		return nil
 	}
 	previousRouteSnapshot := r.routes.Snapshot()
-	previousExitState := exitServiceSnapshot{
-		forwardRuleConfigs: cloneForwardRuleConfigs(r.forwardRuleConfigs),
-		exitTunnelConfigs:  cloneIPTunnelConfigs(r.exitTunnelConfigs),
-		natConfigs:         cloneNATConfigs(r.natConfigs),
-		forwardingManaged:  r.forwardingManaged,
+	previousTunnelState := tunnelServiceSnapshot{
+		selectedExitTunnelConfigs: cloneIPTunnelConfigs(r.selectedExitTunnelConfigs),
+		forwardRuleConfigs:        cloneForwardRuleConfigs(r.forwardRuleConfigs),
+		hostedExitTunnelConfigs:   cloneIPTunnelConfigs(r.hostedExitTunnelConfigs),
+		natConfigs:                cloneNATConfigs(r.natConfigs),
+		forwardingManaged:         r.forwardingManaged,
 	}
 	wgCfg, ok := wireGuardConfigFromControl(privateKey, cfgResp)
 	if !ok {
@@ -431,7 +439,7 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 		return err
 	}
 	if err := r.applySelectedExitTunnels(ctx, selectedTunnelConfigs); err != nil {
-		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousTunnelState)
 		if rollbackErr != nil {
 			return fmt.Errorf("apply selected exit tunnels: %w (rollback failed: %v)", err, rollbackErr)
 		}
@@ -439,18 +447,18 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 	}
 	r.routes.SetExitRoute(selectedExitIfName, selectedExitGateway)
 	if err := r.routes.Apply(ctx, cfgResp.Routes); err != nil {
-		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousTunnelState)
 		if rollbackErr != nil {
 			return fmt.Errorf("apply routes: %w (rollback failed: %v)", err, rollbackErr)
 		}
 		return fmt.Errorf("apply routes: %w", err)
 	}
-	if err := r.configureExitServices(ctx, cfgResp); err != nil {
-		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousExitState)
+	if err := r.configureHostedExitServices(ctx, cfgResp); err != nil {
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousTunnelState)
 		if rollbackErr != nil {
-			return fmt.Errorf("configure exit services: %w (rollback failed: %v)", err, rollbackErr)
+			return fmt.Errorf("configure hosted exit services: %w (rollback failed: %v)", err, rollbackErr)
 		}
-		return fmt.Errorf("configure exit services: %w", err)
+		return fmt.Errorf("configure hosted exit services: %w", err)
 	}
 	return nil
 }
@@ -491,7 +499,7 @@ func resolvePreferredExitNode(exitNodes []model.PeerInfo, preferred string) stri
 	return ""
 }
 
-func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.ConfigResponse) error {
+func (r *Runner) configureHostedExitServices(ctx context.Context, cfgResp *model.ConfigResponse) error {
 	if cfgResp == nil || cfgResp.Self.Role != model.RoleExitNode {
 		return nil
 	}
@@ -502,10 +510,10 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	if routeInfo == nil || routeInfo.Interface == "" {
 		return nil
 	}
-	if err := r.teardownExitServices(ctx); err != nil {
+	if err := r.teardownHostedExitServices(ctx); err != nil {
 		return err
 	}
-	tunnelConfigs, forwardingRules, natConfigs, err := exitTunnelConfigsFromConfig(cfgResp, routeInfo)
+	tunnelConfigs, forwardingRules, natConfigs, err := hostedExitTunnelConfigsFromConfig(cfgResp, routeInfo)
 	if err != nil {
 		return err
 	}
@@ -522,12 +530,12 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 		}
 		r.forwardingManaged = true
 	}
-	r.exitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(tunnelConfigs))
+	r.hostedExitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(tunnelConfigs))
 	for _, tunnelCfg := range tunnelConfigs {
 		if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil {
 			return err
 		}
-		r.exitTunnelConfigs = append(r.exitTunnelConfigs, tunnelCfg)
+		r.hostedExitTunnelConfigs = append(r.hostedExitTunnelConfigs, tunnelCfg)
 	}
 	r.forwardRuleConfigs = make([]platform.ForwardRuleConfig, 0, len(forwardingRules))
 	for _, forwardCfg := range forwardingRules {
@@ -546,7 +554,7 @@ func (r *Runner) configureExitServices(ctx context.Context, cfgResp *model.Confi
 	return nil
 }
 
-func (r *Runner) teardownExitServices(ctx context.Context) error {
+func (r *Runner) teardownHostedExitServices(ctx context.Context) error {
 	var firstErr error
 	for index := len(r.natConfigs) - 1; index >= 0; index-- {
 		removeErr := r.network.RemoveNAT(ctx, r.natConfigs[index])
@@ -562,13 +570,13 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 		}
 	}
 	r.forwardRuleConfigs = nil
-	for index := len(r.exitTunnelConfigs) - 1; index >= 0; index-- {
-		removeErr := r.network.RemoveIPTunnel(ctx, r.exitTunnelConfigs[index].Name)
+	for index := len(r.hostedExitTunnelConfigs) - 1; index >= 0; index-- {
+		removeErr := r.network.RemoveIPTunnel(ctx, r.hostedExitTunnelConfigs[index].Name)
 		if removeErr != nil && firstErr == nil {
 			firstErr = removeErr
 		}
 	}
-	r.exitTunnelConfigs = nil
+	r.hostedExitTunnelConfigs = nil
 	if r.forwardingManaged {
 		if err := r.network.DisableForwarding(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -578,18 +586,37 @@ func (r *Runner) teardownExitServices(ctx context.Context) error {
 	return firstErr
 }
 
-type exitServiceSnapshot struct {
-	forwardRuleConfigs []platform.ForwardRuleConfig
-	exitTunnelConfigs  []platform.IPTunnelConfig
-	natConfigs         []platform.NATConfig
-	forwardingManaged  bool
+func (r *Runner) teardownSelectedExitTunnels(ctx context.Context) error {
+	var firstErr error
+	for index := len(r.selectedExitTunnelConfigs) - 1; index >= 0; index-- {
+		removeErr := r.network.RemoveIPTunnel(ctx, r.selectedExitTunnelConfigs[index].Name)
+		if removeErr != nil && firstErr == nil {
+			firstErr = removeErr
+		}
+	}
+	r.selectedExitTunnelConfigs = nil
+	return firstErr
 }
 
-func (r *Runner) persistedExitServiceSnapshot() *state.PersistedExitServiceSnapshot {
-	if len(r.forwardRuleConfigs) == 0 && len(r.exitTunnelConfigs) == 0 && len(r.natConfigs) == 0 && !r.forwardingManaged {
+type tunnelServiceSnapshot struct {
+	selectedExitTunnelConfigs []platform.IPTunnelConfig
+	forwardRuleConfigs        []platform.ForwardRuleConfig
+	hostedExitTunnelConfigs   []platform.IPTunnelConfig
+	natConfigs                []platform.NATConfig
+	forwardingManaged         bool
+}
+
+func (r *Runner) persistedTunnelServiceSnapshot() *state.PersistedExitServiceSnapshot {
+	if len(r.selectedExitTunnelConfigs) == 0 && len(r.forwardRuleConfigs) == 0 && len(r.hostedExitTunnelConfigs) == 0 && len(r.natConfigs) == 0 && !r.forwardingManaged {
 		return nil
 	}
 	persisted := &state.PersistedExitServiceSnapshot{ForwardingManaged: r.forwardingManaged}
+	if len(r.selectedExitTunnelConfigs) > 0 {
+		persisted.SelectedExitTunnelConfigs = make([]state.PersistedIPTunnelConfig, 0, len(r.selectedExitTunnelConfigs))
+		for _, cfg := range r.selectedExitTunnelConfigs {
+			persisted.SelectedExitTunnelConfigs = append(persisted.SelectedExitTunnelConfigs, persistedIPTunnelConfig(cfg))
+		}
+	}
 	if len(r.forwardRuleConfigs) > 0 {
 		persisted.ForwardRuleConfigs = make([]state.PersistedForwardRuleConfig, 0, len(r.forwardRuleConfigs))
 		for _, cfg := range r.forwardRuleConfigs {
@@ -600,20 +627,10 @@ func (r *Runner) persistedExitServiceSnapshot() *state.PersistedExitServiceSnaps
 			persisted.ForwardRuleConfigs = append(persisted.ForwardRuleConfigs, item)
 		}
 	}
-	if len(r.exitTunnelConfigs) > 0 {
-		persisted.ExitTunnelConfigs = make([]state.PersistedIPTunnelConfig, 0, len(r.exitTunnelConfigs))
-		for _, cfg := range r.exitTunnelConfigs {
-			item := state.PersistedIPTunnelConfig{Name: cfg.Name}
-			if cfg.Local != nil {
-				item.Local = cfg.Local.String()
-			}
-			if cfg.Remote != nil {
-				item.Remote = cfg.Remote.String()
-			}
-			if cfg.AddressCIDR != nil {
-				item.AddressCIDR = cfg.AddressCIDR.String()
-			}
-			persisted.ExitTunnelConfigs = append(persisted.ExitTunnelConfigs, item)
+	if len(r.hostedExitTunnelConfigs) > 0 {
+		persisted.HostedExitTunnelConfigs = make([]state.PersistedIPTunnelConfig, 0, len(r.hostedExitTunnelConfigs))
+		for _, cfg := range r.hostedExitTunnelConfigs {
+			persisted.HostedExitTunnelConfigs = append(persisted.HostedExitTunnelConfigs, persistedIPTunnelConfig(cfg))
 		}
 	}
 	if len(r.natConfigs) > 0 {
@@ -632,13 +649,32 @@ func (r *Runner) persistedExitServiceSnapshot() *state.PersistedExitServiceSnaps
 	return persisted
 }
 
-func (r *Runner) loadPersistedExitServiceSnapshot(snapshot *state.PersistedExitServiceSnapshot) error {
+func (r *Runner) loadPersistedTunnelServiceSnapshot(snapshot *state.PersistedExitServiceSnapshot) error {
+	return r.loadPersistedTunnelServiceSnapshotFromConfig(snapshot, nil)
+}
+
+func (r *Runner) loadPersistedTunnelServiceSnapshotFromConfig(snapshot *state.PersistedExitServiceSnapshot, cfgResp *model.ConfigResponse) error {
+	r.selectedExitTunnelConfigs = nil
 	r.forwardRuleConfigs = nil
-	r.exitTunnelConfigs = nil
+	r.hostedExitTunnelConfigs = nil
 	r.natConfigs = nil
 	r.forwardingManaged = false
 	if snapshot == nil {
 		return nil
+	}
+	selectedTunnelConfigs, hostedTunnelConfigs, err := splitPersistedTunnelConfigs(snapshot, cfgResp)
+	if err != nil {
+		return err
+	}
+	if len(selectedTunnelConfigs) > 0 {
+		r.selectedExitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(selectedTunnelConfigs))
+		for _, cfg := range selectedTunnelConfigs {
+			item, err := ipTunnelConfigFromPersisted(cfg)
+			if err != nil {
+				return err
+			}
+			r.selectedExitTunnelConfigs = append(r.selectedExitTunnelConfigs, item)
+		}
 	}
 	if len(snapshot.ForwardRuleConfigs) > 0 {
 		r.forwardRuleConfigs = make([]platform.ForwardRuleConfig, 0, len(snapshot.ForwardRuleConfigs))
@@ -654,31 +690,14 @@ func (r *Runner) loadPersistedExitServiceSnapshot(snapshot *state.PersistedExitS
 			r.forwardRuleConfigs = append(r.forwardRuleConfigs, item)
 		}
 	}
-	if len(snapshot.ExitTunnelConfigs) > 0 {
-		r.exitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(snapshot.ExitTunnelConfigs))
-		for _, cfg := range snapshot.ExitTunnelConfigs {
-			item := platform.IPTunnelConfig{Name: cfg.Name}
-			if strings.TrimSpace(cfg.Local) != "" {
-				item.Local = net.ParseIP(strings.TrimSpace(cfg.Local))
-				if item.Local == nil {
-					return fmt.Errorf("parse persisted tunnel local ip %q", cfg.Local)
-				}
+	if len(hostedTunnelConfigs) > 0 {
+		r.hostedExitTunnelConfigs = make([]platform.IPTunnelConfig, 0, len(hostedTunnelConfigs))
+		for _, cfg := range hostedTunnelConfigs {
+			item, err := ipTunnelConfigFromPersisted(cfg)
+			if err != nil {
+				return err
 			}
-			if strings.TrimSpace(cfg.Remote) != "" {
-				item.Remote = net.ParseIP(strings.TrimSpace(cfg.Remote))
-				if item.Remote == nil {
-					return fmt.Errorf("parse persisted tunnel remote ip %q", cfg.Remote)
-				}
-			}
-			if strings.TrimSpace(cfg.AddressCIDR) != "" {
-				ip, cidr, err := net.ParseCIDR(strings.TrimSpace(cfg.AddressCIDR))
-				if err != nil {
-					return fmt.Errorf("parse persisted tunnel cidr %q: %w", cfg.AddressCIDR, err)
-				}
-				cidr.IP = ip
-				item.AddressCIDR = cidr
-			}
-			r.exitTunnelConfigs = append(r.exitTunnelConfigs, item)
+			r.hostedExitTunnelConfigs = append(r.hostedExitTunnelConfigs, item)
 		}
 	}
 	if len(snapshot.NATConfigs) > 0 {
@@ -745,6 +764,75 @@ func cloneIPTunnelConfigs(configs []platform.IPTunnelConfig) []platform.IPTunnel
 	return cloned
 }
 
+func persistedIPTunnelConfig(cfg platform.IPTunnelConfig) state.PersistedIPTunnelConfig {
+	item := state.PersistedIPTunnelConfig{Name: cfg.Name}
+	if cfg.Local != nil {
+		item.Local = cfg.Local.String()
+	}
+	if cfg.Remote != nil {
+		item.Remote = cfg.Remote.String()
+	}
+	if cfg.AddressCIDR != nil {
+		item.AddressCIDR = cfg.AddressCIDR.String()
+	}
+	return item
+}
+
+func ipTunnelConfigFromPersisted(cfg state.PersistedIPTunnelConfig) (platform.IPTunnelConfig, error) {
+	item := platform.IPTunnelConfig{Name: cfg.Name}
+	if strings.TrimSpace(cfg.Local) != "" {
+		item.Local = net.ParseIP(strings.TrimSpace(cfg.Local))
+		if item.Local == nil {
+			return platform.IPTunnelConfig{}, fmt.Errorf("parse persisted tunnel local ip %q", cfg.Local)
+		}
+	}
+	if strings.TrimSpace(cfg.Remote) != "" {
+		item.Remote = net.ParseIP(strings.TrimSpace(cfg.Remote))
+		if item.Remote == nil {
+			return platform.IPTunnelConfig{}, fmt.Errorf("parse persisted tunnel remote ip %q", cfg.Remote)
+		}
+	}
+	if strings.TrimSpace(cfg.AddressCIDR) != "" {
+		ip, cidr, err := net.ParseCIDR(strings.TrimSpace(cfg.AddressCIDR))
+		if err != nil {
+			return platform.IPTunnelConfig{}, fmt.Errorf("parse persisted tunnel cidr %q: %w", cfg.AddressCIDR, err)
+		}
+		cidr.IP = ip
+		item.AddressCIDR = cidr
+	}
+	return item, nil
+}
+
+func splitPersistedTunnelConfigs(snapshot *state.PersistedExitServiceSnapshot, cfgResp *model.ConfigResponse) ([]state.PersistedIPTunnelConfig, []state.PersistedIPTunnelConfig, error) {
+	if snapshot == nil {
+		return nil, nil, nil
+	}
+	if len(snapshot.SelectedExitTunnelConfigs) > 0 || len(snapshot.HostedExitTunnelConfigs) > 0 {
+		return append([]state.PersistedIPTunnelConfig(nil), snapshot.SelectedExitTunnelConfigs...), append([]state.PersistedIPTunnelConfig(nil), snapshot.HostedExitTunnelConfigs...), nil
+	}
+	if len(snapshot.ExitTunnelConfigs) == 0 {
+		return nil, nil, nil
+	}
+	selectedConfigs, _, _, err := selectedExitTunnelConfigsFromConfig(cfgResp)
+	if err != nil {
+		return nil, nil, err
+	}
+	selectedByName := make(map[string]struct{}, len(selectedConfigs))
+	for _, cfg := range selectedConfigs {
+		selectedByName[cfg.Name] = struct{}{}
+	}
+	selected := make([]state.PersistedIPTunnelConfig, 0)
+	hosted := make([]state.PersistedIPTunnelConfig, 0, len(snapshot.ExitTunnelConfigs))
+	for _, cfg := range snapshot.ExitTunnelConfigs {
+		if _, ok := selectedByName[cfg.Name]; ok {
+			selected = append(selected, cfg)
+			continue
+		}
+		hosted = append(hosted, cfg)
+	}
+	return selected, hosted, nil
+}
+
 func cloneNATConfigs(configs []platform.NATConfig) []platform.NATConfig {
 	if len(configs) == 0 {
 		return nil
@@ -765,9 +853,9 @@ func cloneNATConfigs(configs []platform.NATConfig) []platform.NATConfig {
 	return cloned
 }
 
-func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot route.Snapshot, previousExitState exitServiceSnapshot) error {
+func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot route.Snapshot, previousTunnelState tunnelServiceSnapshot) error {
 	var firstErr error
-	if err := r.rollbackExitServices(ctx, previousExitState); err != nil {
+	if err := r.rollbackTunnelServices(ctx, previousTunnelState); err != nil {
 		firstErr = err
 	}
 	if err := r.routes.Restore(ctx, previousRouteSnapshot); err != nil && firstErr == nil {
@@ -776,10 +864,11 @@ func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot 
 	return firstErr
 }
 
-func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceSnapshot) error {
+func (r *Runner) rollbackTunnelServices(ctx context.Context, previous tunnelServiceSnapshot) error {
 	var firstErr error
 	currentForwardRules := cloneForwardRuleConfigs(r.forwardRuleConfigs)
-	currentTunnels := cloneIPTunnelConfigs(r.exitTunnelConfigs)
+	currentSelectedTunnels := cloneIPTunnelConfigs(r.selectedExitTunnelConfigs)
+	currentHostedTunnels := cloneIPTunnelConfigs(r.hostedExitTunnelConfigs)
 	currentNATs := cloneNATConfigs(r.natConfigs)
 	if !sameNATConfigSets(currentNATs, previous.natConfigs) {
 		for index := len(currentNATs) - 1; index >= 0; index-- {
@@ -795,15 +884,29 @@ func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceS
 			}
 		}
 	}
-	if !sameIPTunnelConfigSets(currentTunnels, previous.exitTunnelConfigs) {
-		for index := len(currentTunnels) - 1; index >= 0; index-- {
-			if err := r.network.RemoveIPTunnel(ctx, currentTunnels[index].Name); err != nil && firstErr == nil {
+	if !sameIPTunnelConfigSets(currentHostedTunnels, previous.hostedExitTunnelConfigs) {
+		for index := len(currentHostedTunnels) - 1; index >= 0; index-- {
+			if err := r.network.RemoveIPTunnel(ctx, currentHostedTunnels[index].Name); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
 	}
-	if !sameIPTunnelConfigSets(previous.exitTunnelConfigs, currentTunnels) {
-		for _, tunnelCfg := range previous.exitTunnelConfigs {
+	if !sameIPTunnelConfigSets(currentSelectedTunnels, previous.selectedExitTunnelConfigs) {
+		for index := len(currentSelectedTunnels) - 1; index >= 0; index-- {
+			if err := r.network.RemoveIPTunnel(ctx, currentSelectedTunnels[index].Name); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if !sameIPTunnelConfigSets(previous.hostedExitTunnelConfigs, currentHostedTunnels) {
+		for _, tunnelCfg := range previous.hostedExitTunnelConfigs {
+			if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if !sameIPTunnelConfigSets(previous.selectedExitTunnelConfigs, currentSelectedTunnels) {
+		for _, tunnelCfg := range previous.selectedExitTunnelConfigs {
 			if err := r.network.EnsureIPTunnel(ctx, tunnelCfg); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -834,7 +937,8 @@ func (r *Runner) rollbackExitServices(ctx context.Context, previous exitServiceS
 		}
 	}
 	r.forwardRuleConfigs = cloneForwardRuleConfigs(previous.forwardRuleConfigs)
-	r.exitTunnelConfigs = cloneIPTunnelConfigs(previous.exitTunnelConfigs)
+	r.selectedExitTunnelConfigs = cloneIPTunnelConfigs(previous.selectedExitTunnelConfigs)
+	r.hostedExitTunnelConfigs = cloneIPTunnelConfigs(previous.hostedExitTunnelConfigs)
 	r.natConfigs = cloneNATConfigs(previous.natConfigs)
 	r.forwardingManaged = previous.forwardingManaged
 	return firstErr
@@ -850,7 +954,7 @@ func applyTunnelConfigs(ctx context.Context, network platform.NetworkManager, co
 }
 
 func (r *Runner) applySelectedExitTunnels(ctx context.Context, configs []platform.IPTunnelConfig) error {
-	current := cloneIPTunnelConfigs(r.exitTunnelConfigs)
+	current := cloneIPTunnelConfigs(r.selectedExitTunnelConfigs)
 	if sameIPTunnelConfigSets(current, configs) {
 		return nil
 	}
@@ -859,15 +963,15 @@ func (r *Runner) applySelectedExitTunnels(ctx context.Context, configs []platfor
 			return err
 		}
 	}
-	r.exitTunnelConfigs = nil
+	r.selectedExitTunnelConfigs = nil
 	if err := applyTunnelConfigs(ctx, r.network, configs); err != nil {
 		if rollbackErr := applyTunnelConfigs(ctx, r.network, current); rollbackErr != nil {
 			return fmt.Errorf("apply selected exit tunnels: %w (restore previous tunnels failed: %v)", err, rollbackErr)
 		}
-		r.exitTunnelConfigs = cloneIPTunnelConfigs(current)
+		r.selectedExitTunnelConfigs = cloneIPTunnelConfigs(current)
 		return err
 	}
-	r.exitTunnelConfigs = cloneIPTunnelConfigs(configs)
+	r.selectedExitTunnelConfigs = cloneIPTunnelConfigs(configs)
 	return nil
 }
 
@@ -923,7 +1027,7 @@ func sameIPValues(left, right net.IP) bool {
 	return left.Equal(right)
 }
 
-func exitTunnelConfigsFromConfig(cfgResp *model.ConfigResponse, routeInfo *platform.RouteInfo) ([]platform.IPTunnelConfig, []platform.ForwardRuleConfig, []platform.NATConfig, error) {
+func hostedExitTunnelConfigsFromConfig(cfgResp *model.ConfigResponse, routeInfo *platform.RouteInfo) ([]platform.IPTunnelConfig, []platform.ForwardRuleConfig, []platform.NATConfig, error) {
 	if cfgResp == nil || len(cfgResp.HostedExitTunnels) == 0 {
 		return nil, nil, nil, nil
 	}

@@ -63,7 +63,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 16. 已为默认路由切换和 exit 节点清理增加一层最小异常恢复与幂等控制，包括新路由安装失败回滚、默认路由 fallback 恢复、exit 服务失败时的路由回滚、仅恢复 agent 自己开启的 forwarding、FORWARD 链规则回滚，以及 NAT 规则收敛与删除前检查。
 17. route manager 已具备统一的路由差异同步、安装/删除双向回滚、默认路由 fallback 管理，以及路由快照持久化与启动恢复准备能力。
 18. 稳定的单出口路径继续沿用已验证通过的数据面；与历史单-relay 冲突模型相关的验证脚本仅作为兼容回归保留，不再代表当前主线架构。
-19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧也已接入对应的 Linux tunnel 管理逻辑；server 继续只承担基础 overlay relay 和控制面职责，历史 experimental per-exit relay 过渡层已经从主实现中删除。
+19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧已按 client 侧 selected-exit tunnel 与 exit 侧 hosted-exit tunnel 分离运行态和恢复快照；server 继续只承担基础 overlay relay 和控制面职责，历史 experimental per-exit relay 过渡层已经从主实现中删除，同时本地 state 仍兼容旧的 combined tunnel 快照读取。
 20. 当前仓库内两条验证路径都已经重新通过：`scripts/exit-node-lab.sh` 可稳定验证单出口真实 HTTP 出网，`scripts/multi-exit-lab.sh` 可验证两个 client 同时选择不同 exit 时的真实 HTTP 出网。
 21. 控制面已支持节点主动注销、心跳超时自动清理 stale node、复用 bootstrap token 重新注册；server relay 启动前会先清理 stale 节点，并在检测到残留 relay 接口时先清理再重试创建设备；relay 地址设置失败时会回滚 peer 配置，relay sync 失败时也会回滚内存 runtime 状态。当前已补上这些恢复路径，以及 forwarding ownership 启动/关闭路径对应的服务端故障注入测试，并增加了单机 server 重启残留现场实验脚本。
 
@@ -169,7 +169,7 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 当前多出口 direct-tunnel 实验验证脚本。
 
 21. [scripts/exit-recovery-lab.sh](scripts/exit-recovery-lab.sh)
-验证 exit agent 异常退出后，启动恢复逻辑是否会清理残留 tunnel、FORWARD、NAT 和 forwarding 状态。
+验证 direct-tunnel 路径中 client 侧 selected-exit tunnel 与 exit 侧 hosted-exit tunnel 在异常退出后的启动恢复清理。
 
 22. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
 验证同一个节点先注册为 client，再改为 exit 并修改 node_name 后，无需删库即可重新注册。
@@ -367,7 +367,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
 
 ## 出口节点脚本
 
@@ -426,12 +426,12 @@ sudo bash scripts/multi-exit-lab.sh
 
 这个脚本会在一台 Linux 主机上完成下面这些动作：
 
-1. 先建立单出口真实出网路径，并确认 exit 节点已经持久化 `exit_service_snapshot`。
-2. 直接杀掉 exit agent 进程，模拟异常退出。
-3. 验证异常退出后 tunnel、FORWARD、NAT 和 forwarding 状态仍残留在系统里。
-4. 停掉 server，在控制面不可达的情况下重启 exit agent。
-5. 验证启动恢复逻辑会根据本地 state 清理残留 tunnel、FORWARD、NAT，并把 `ip_forward` 恢复到 `0`。
-6. 验证清理完成后，本地 state 中的 `exit_service_snapshot` 也会被清空。
+1. 先建立单出口真实出网路径，并确认 client 侧和 exit 侧都已经持久化 `exit_service_snapshot`。
+2. 直接杀掉 client agent 和 exit agent 进程，模拟 direct-tunnel 双侧异常退出。
+3. 验证异常退出后，client 侧 selected-exit tunnel、exit 侧 hosted-exit tunnel、FORWARD、NAT 和 forwarding 状态仍残留在系统里。
+4. 停掉 server，在控制面不可达的情况下分别重启 client 和 exit agent。
+5. 验证启动恢复逻辑会根据本地 state 清理 client 侧 selected-exit tunnel，以及 exit 侧 hosted-exit tunnel、FORWARD、NAT，并把 `ip_forward` 恢复到启动前原值。
+6. 验证清理完成后，client 和 exit 两侧本地 state 中的 `exit_service_snapshot` 都会被清空。
 
 运行方式：
 
@@ -525,7 +525,8 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 
 - [x] 服务端 WireGuard 中继面的异常恢复与清理回滚已阶段性完成
 	当前已补上启动前 stale 节点清理、残留 relay 接口清理后重试、relay 地址设置失败时的 peer 回滚、relay sync 失败时的 runtime 快照回滚，以及 forwarding ownership 启动/关闭路径的故障注入测试；并增加了单机 server 重启残留现场实验脚本。该方向先按阶段性完成收口，暂不继续扩散设备状态接管等后续增强。
-- [ ] 继续收敛当前多出口 direct-tunnel 实现的命名、恢复逻辑和兼容层边界
+- [x] 多出口 direct-tunnel 实现的命名、恢复逻辑和兼容层边界已阶段性完成
+	当前已将 selected-exit tunnel 与 hosted-exit tunnel 的运行态、回滚和持久化快照拆分，并保留对旧 combined tunnel state 的兼容读取；agent 内部的 direct-tunnel 旧命名也已收敛到 selected/hosted tunnel 语义，并补上了 client/exit 双侧异常恢复实验脚本验证。该方向先按阶段性完成收口，暂不继续扩散持久化兼容层历史命名等后续增强。
 - [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
 - [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
 - [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑

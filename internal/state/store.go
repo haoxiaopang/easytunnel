@@ -29,10 +29,12 @@ type LocalState struct {
 }
 
 type PersistedExitServiceSnapshot struct {
-	ForwardRuleConfigs []PersistedForwardRuleConfig `json:"forward_rule_configs,omitempty"`
-	ExitTunnelConfigs  []PersistedIPTunnelConfig    `json:"exit_tunnel_configs,omitempty"`
-	NATConfigs         []PersistedNATConfig         `json:"nat_configs,omitempty"`
-	ForwardingManaged  bool                         `json:"forwarding_managed,omitempty"`
+	ForwardRuleConfigs        []PersistedForwardRuleConfig `json:"forward_rule_configs,omitempty"`
+	SelectedExitTunnelConfigs []PersistedIPTunnelConfig    `json:"selected_exit_tunnel_configs,omitempty"`
+	HostedExitTunnelConfigs   []PersistedIPTunnelConfig    `json:"hosted_exit_tunnel_configs,omitempty"`
+	ExitTunnelConfigs         []PersistedIPTunnelConfig    `json:"exit_tunnel_configs,omitempty"`
+	NATConfigs                []PersistedNATConfig         `json:"nat_configs,omitempty"`
+	ForwardingManaged         bool                         `json:"forwarding_managed,omitempty"`
 }
 
 type PersistedForwardRuleConfig struct {

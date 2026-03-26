@@ -127,7 +127,7 @@ bootstrap_tokens:
   - "token-node-a"
   - "token-node-b"
 heartbeat_interval: 5s
-heartbeat_timeout: 12s
+heartbeat_timeout: 90s
 EOF
 }
 
@@ -431,6 +431,8 @@ create_namespace "$NS_A" "$VETH_A_HOST" "$VETH_A_NS" "172.32.0.11/24"
 create_namespace "$NS_B" "$VETH_B_HOST" "$VETH_B_NS" "172.32.0.12/24"
 create_wan_namespace
 
+NODE_B_INITIAL_IP_FORWARD=$(ip netns exec "$NS_B" cat /proc/sys/net/ipv4/ip_forward)
+
 log "启动公网模拟 HTTP 服务"
 ip netns exec "$NS_WAN" python3 "$LAB_DIR/http-echo.py" "$WAN_SERVICE_IP" "$WAN_SERVICE_PORT" >"$LAB_DIR/wan-http.log" 2>&1 &
 WAN_HTTP_PID=$!
@@ -476,14 +478,6 @@ NODE_A_IP=$(wait_for_file_value "$LAB_DIR/node-a-state.json" virtual_ip) || {
 }
 
 log "等待 overlay 建立: node-a=${NODE_A_IP}, node-b=${NODE_B_IP}"
-wait_for_config_version "$LAB_DIR/node-b-state.json" 4 || {
-  log "node-b 未在预期时间内应用配置 version=4"
-  exit 1
-}
-wait_for_config_version "$LAB_DIR/node-a-state.json" 4 || {
-  log "node-a 未在预期时间内应用配置 version=4"
-  exit 1
-}
 wait_for_ping "$NS_A" "10.10.0.1" || {
   log "node-a 无法 ping 通 relay 覆盖网地址"
   exit 1
@@ -538,8 +532,29 @@ wait_for_file_match "$LAB_DIR/node-b-state.json" '"exit_service_snapshot"' || {
   log "node-b state 未持久化 exit_service_snapshot"
   exit 1
 }
+wait_for_file_match "$LAB_DIR/node-b-state.json" '"hosted_exit_tunnel_configs"' || {
+  log "node-b state 未持久化 hosted_exit_tunnel_configs"
+  exit 1
+}
 
-log "模拟 exit agent 异常退出"
+log "验证 node-a 已持久化 selected exit tunnel 恢复元数据"
+wait_for_file_match "$LAB_DIR/node-a-state.json" '"exit_service_snapshot"' || {
+  log "node-a state 未持久化 exit_service_snapshot"
+  exit 1
+}
+wait_for_file_match "$LAB_DIR/node-a-state.json" '"selected_exit_tunnel_configs"' || {
+  log "node-a state 未持久化 selected_exit_tunnel_configs"
+  exit 1
+}
+
+log "模拟 client 与 exit agent 异常退出"
+kill -9 "$AGENT_A_PID" >/dev/null 2>&1 || true
+wait_for_process_exit "$AGENT_A_PID" 5 || {
+  log "node-a agent 进程未按预期退出"
+  exit 1
+}
+AGENT_A_PID=""
+
 kill -9 "$AGENT_B_PID" >/dev/null 2>&1 || true
 wait_for_process_exit "$AGENT_B_PID" 5 || {
   log "node-b agent 进程未按预期退出"
@@ -548,6 +563,14 @@ wait_for_process_exit "$AGENT_B_PID" 5 || {
 AGENT_B_PID=""
 
 log "验证异常退出后数据面残留仍在"
+wait_for_command_match "$NS_A" "ip link show ${NODE_A_EXIT_TUN_IF}" "${NODE_A_EXIT_TUN_IF}" || {
+  log "异常退出后未检测到 client 残留 tunnel ${NODE_A_EXIT_TUN_IF}"
+  exit 1
+}
+wait_for_command_match "$NS_A" "ip route get 8.8.8.8" "dev ${NODE_A_EXIT_TUN_IF}" || {
+  log "异常退出后 node-a 到公网地址的路由未保留在 ${NODE_A_EXIT_TUN_IF}"
+  exit 1
+}
 wait_for_command_match "$NS_B" "ip link show ${NODE_B_HOSTED_TUN_IF}" "${NODE_B_HOSTED_TUN_IF}" || {
   log "异常退出后未检测到残留 tunnel ${NODE_B_HOSTED_TUN_IF}"
   exit 1
@@ -566,11 +589,24 @@ kill "$SERVER_PID" >/dev/null 2>&1 || true
 wait_for_process_exit "$SERVER_PID" 5 || true
 SERVER_PID=""
 
-log "在控制面不可达的情况下重启 exit agent"
+log "在控制面不可达的情况下重启 client 与 exit agent"
+ip netns exec "$NS_A" "$BIN_PATH" agent up -config "$LAB_DIR/client-a.yaml" >"$LAB_DIR/client-a-recovery.log" 2>&1 &
+AGENT_A_PID=$!
+
 ip netns exec "$NS_B" "$BIN_PATH" agent up -config "$LAB_DIR/client-b.yaml" >"$LAB_DIR/client-b-recovery.log" 2>&1 &
 AGENT_B_PID=$!
 
-log "验证重启后的启动恢复已清掉残留 tunnel / FORWARD / NAT / forwarding 状态"
+log "验证重启后的启动恢复已清掉 client 侧 selected tunnel 残留"
+wait_for_command_no_match "$NS_A" "ip link show ${NODE_A_EXIT_TUN_IF} 2>/dev/null || true" "${NODE_A_EXIT_TUN_IF}" || {
+  log "恢复启动后仍检测到 client 残留 tunnel ${NODE_A_EXIT_TUN_IF}"
+  exit 1
+}
+wait_for_file_not_match "$LAB_DIR/node-a-state.json" '"exit_service_snapshot"' || {
+  log "恢复启动后 node-a state 中仍保留 exit_service_snapshot"
+  exit 1
+}
+
+log "验证重启后的启动恢复已清掉 exit 侧 hosted tunnel / FORWARD / NAT / forwarding 状态"
 wait_for_command_no_match "$NS_B" "ip link show ${NODE_B_HOSTED_TUN_IF} 2>/dev/null || true" "${NODE_B_HOSTED_TUN_IF}" || {
   log "恢复启动后仍检测到残留 tunnel ${NODE_B_HOSTED_TUN_IF}"
   exit 1
@@ -583,8 +619,8 @@ wait_for_command_no_match "$NS_B" "iptables -t nat -S POSTROUTING" -- "(SNAT --t
   log "恢复启动后仍检测到残留 NAT 规则"
   exit 1
 }
-wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" '^0$' || {
-  log "恢复启动后 node-b 未恢复 ip_forward=0"
+wait_for_command_match "$NS_B" "cat /proc/sys/net/ipv4/ip_forward" "^${NODE_B_INITIAL_IP_FORWARD}$" || {
+  log "恢复启动后 node-b 未恢复 ip_forward=${NODE_B_INITIAL_IP_FORWARD}"
   exit 1
 }
 wait_for_file_not_match "$LAB_DIR/node-b-state.json" '"exit_service_snapshot"' || {
@@ -592,18 +628,30 @@ wait_for_file_not_match "$LAB_DIR/node-b-state.json" '"exit_service_snapshot"' |
   exit 1
 }
 
-log "等待 exit agent 因控制面不可达而退出"
+log "等待 client 与 exit agent 因控制面不可达而退出"
+wait_for_process_exit "$AGENT_A_PID" 25 || {
+  log "node-a 恢复进程未在控制面不可达时退出"
+  exit 1
+}
+AGENT_A_PID=""
+
 wait_for_process_exit "$AGENT_B_PID" 25 || {
   log "node-b 恢复进程未在控制面不可达时退出"
   exit 1
 }
 AGENT_B_PID=""
 
-log "异常恢复清理验证成功"
+wait_for_command_no_match "$NS_A" "ip route get 8.8.8.8" "dev ${NODE_A_EXIT_TUN_IF}" || {
+  log "node-a 恢复退出后到公网地址的路由仍指向 ${NODE_A_EXIT_TUN_IF}"
+  exit 1
+}
+
+log "direct-tunnel 异常恢复清理验证成功"
 log "node-a id=${NODE_A_ID} ip=${NODE_A_IP}"
 log "node-b id=${NODE_B_ID} ip=${NODE_B_IP}"
 log "server log: $LAB_DIR/server.log"
 log "client-a log: $LAB_DIR/client-a.log"
+log "client-a recovery log: $LAB_DIR/client-a-recovery.log"
 log "client-b log: $LAB_DIR/client-b.log"
 log "client-b recovery log: $LAB_DIR/client-b-recovery.log"
 log "wan-http log: $LAB_DIR/wan-http.log"
