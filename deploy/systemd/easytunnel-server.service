@@ -1,0 +1,18 @@
+[Unit]
+Description=EasyTunnel Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/easytunnel server -config /etc/easytunnel/server.yaml
+Restart=on-failure
+RestartSec=5s
+KillMode=process
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

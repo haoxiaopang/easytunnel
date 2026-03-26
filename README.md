@@ -73,7 +73,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径；当前 shutdown/启动恢复已经覆盖 DNS、路由、hosted-exit tunnel、FORWARD、NAT 与 forwarding，但更完整的 system integration 仍未完成。
 3. 虽然 server 已具备最小 relay 配置能力，并继续补强了 stale 节点清理、残留 relay 接口启动恢复和 relay sync 失败回滚，但多出口路径当前仍属于实验能力，尚未承诺稳定性、自动恢复和长期兼容性。
 4. Windows 的 Wintun 接入仍未实现。
-5. 当前服务化运行、更完整的 DNS 能力和稳定性补丁仍未完成。
+5. 当前 Windows service 集成、更完整的 DNS 能力和稳定性补丁仍未完成。
 
 换句话说，当前项目已经完成“一期控制面骨架 + Linux 侧最小 relay/agent 数据面基础设施”，但还没有完成“一期可用组网”。
 
@@ -183,10 +183,16 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 25. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
 验证 server 异常退出后，relay 接口残留或同名残留接口存在时，重启能否自动清理并恢复 relay 服务。
 
-26. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+26. [deploy/systemd](deploy/systemd)
+Linux `systemd` unit 模板目录，包含 agent 模板单元和 server 单元。
+
+27. [docs/systemd.md](docs/systemd.md)
+Linux `systemd` 集成说明文档。
+
+28. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
 当前多出口架构设计文档。
 
-27. [configs/real-env](configs/real-env)
+29. [configs/real-env](configs/real-env)
 真实环境配置样例目录。
 
 ## 控制面 API
@@ -339,6 +345,22 @@ go run ./cmd/easytunnel agent down -config client.yaml
 这个命令会尝试主动向控制面注销当前节点，并复用现有 cleanup 路径清理本地 route、DNS、selected/hosted tunnel、overlay TUN、FORWARD/NAT 等运行态残留。
 如果控制面注销失败，命令仍会继续清理本地运行态，但会保留本地注册身份，便于后续恢复或重试。
 
+### 9. 以 systemd 方式运行
+
+仓库当前已提供最小 Linux `systemd` 集成文件：
+
+1. [deploy/systemd/easytunnel-agent@.service](deploy/systemd/easytunnel-agent@.service)
+2. [deploy/systemd/easytunnel-server.service](deploy/systemd/easytunnel-server.service)
+3. [docs/systemd.md](docs/systemd.md)
+
+其中 agent 单元会把 `systemctl stop` 映射到：
+
+```bash
+/usr/local/bin/easytunnel agent down -config /etc/easytunnel/<instance>.yaml
+```
+
+也就是说，systemd 停止 agent 时会沿用当前 `agent down` 的主动注销和本地清理语义，而不是直接杀进程。
+
 当前 agent 会执行这些动作：
 
 1. 加载本地 state
@@ -377,7 +399,7 @@ go run ./cmd/easytunnel agent down -config client.yaml
 3. 根据已注册节点生成 peer `/32` allowed IP 配置
 4. 开启 IPv4 forwarding
 
-注意：这仍然不代表当前已经完成真实组网。现在缺的是 nftables 兼容、更完整的恢复与服务化集成，以及 Windows 数据面。
+注意：这仍然不代表当前已经完成真实组网。现在缺的是 nftables 兼容、更完整的恢复策略，以及 Windows 数据面。
 
 ## 当前已知限制
 
@@ -389,7 +411,7 @@ go run ./cmd/easytunnel agent down -config client.yaml
 4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，并补上了 shutdown/启动恢复阶段对 DNS、路由、NAT、TUN 的清理；但 nftables 兼容、更完整的 DNS 能力和长期恢复策略仍未完成。
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
-7. 当前没有 systemd service 或 Windows service 集成。
+7. 当前已提供 Linux `systemd` unit 模板和安装说明文档，但仍未覆盖发行版打包、自动安装脚本和 Windows service 集成。
 8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/shutdown-cleanup-lab.sh` 可用于验证正常 shutdown 路径下 client/exit 双侧 route、TUN、FORWARD/NAT 与本地 state 清理，`scripts/agent-down-lab.sh` 可用于验证残留现场下 `agent down` 的主动下线清理与注销，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
 
 ## 出口节点脚本
@@ -592,7 +614,8 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 	当前已提供 `agent status -config client.yaml`，直接读取本地配置和 state 文件，输出节点身份、配置版本、selected exit，以及 route/DNS/exit service 恢复快照摘要；该命令不依赖控制面在线。
 - [x] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
 	当前已提供 `agent down -config client.yaml`；该命令会尝试主动注销当前节点，并清理本地 route/DNS/tunnel/NAT/FORWARD 等运行态。若控制面不可达或注销失败，则保留注册身份，只清理本地运行态。
-- [ ] 支持 Linux 上以 systemd 方式运行
+- [x] 支持 Linux 上以 systemd 方式运行
+	当前仓库已提供 [deploy/systemd](deploy/systemd) 下的 Linux `systemd` unit 模板，以及 [docs/systemd.md](docs/systemd.md) 中的安装、启停和日志查看说明；agent 单元已接入 `ExecStop=... agent down ...` 的主动下线语义。
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入
 - [ ] 实现 Windows 覆盖网路由安装

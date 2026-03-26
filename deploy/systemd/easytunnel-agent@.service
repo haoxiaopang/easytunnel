@@ -1,0 +1,19 @@
+[Unit]
+Description=EasyTunnel Agent (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/easytunnel agent up -config /etc/easytunnel/%i.yaml
+ExecStop=/usr/local/bin/easytunnel agent down -config /etc/easytunnel/%i.yaml
+Restart=on-failure
+RestartSec=5s
+KillMode=process
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
