@@ -1,5 +1,4 @@
 package server
-package server
 
 import (
 	"path/filepath"

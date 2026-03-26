@@ -65,12 +65,13 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 18. 稳定的单出口路径继续沿用已验证通过的数据面；与历史单-relay 冲突模型相关的验证脚本仅作为兼容回归保留，不再代表当前主线架构。
 19. 多出口实验路线已经从“overlay relay + 第二层 WG attachment relay”收敛到“基础 overlay WG + client/exit 直连 IP tunnel”。当前控制面已经下发 `selected_exit_tunnel` 与 `hosted_exit_tunnels`，agent 侧也已接入对应的 Linux tunnel 管理逻辑；server 继续只承担基础 overlay relay 和控制面职责，历史 experimental per-exit relay 过渡层已经从主实现中删除。
 20. 当前仓库内两条验证路径都已经重新通过：`scripts/exit-node-lab.sh` 可稳定验证单出口真实 HTTP 出网，`scripts/multi-exit-lab.sh` 可验证两个 client 同时选择不同 exit 时的真实 HTTP 出网。
+21. 控制面已支持节点主动注销、心跳超时自动清理 stale node、复用 bootstrap token 重新注册；server relay 启动前会先清理 stale 节点，并在检测到残留 relay 接口时先清理再重试创建设备；relay 地址设置失败时会回滚 peer 配置，relay sync 失败时也会回滚内存 runtime 状态。当前已补上这些恢复路径，以及 forwarding ownership 启动/关闭路径对应的服务端故障注入测试，并增加了单机 server 重启残留现场实验脚本。
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
 1. Linux 数据面目前已经具备最小可联调闭环，并补上了一层默认路由、FORWARD 规则和 NAT 的回滚与幂等保护，但仍未覆盖完整 shutdown 回滚、持久化恢复和更稳健的异常处理。
 2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 shutdown 全链路回滚和持久化恢复仍未完成。
-3. 虽然 server 已具备最小 relay 配置能力，并继续补强了异常恢复与清理回滚，但多出口路径当前仍属于实验能力，尚未承诺稳定性、自动恢复和长期兼容性。
+3. 虽然 server 已具备最小 relay 配置能力，并继续补强了 stale 节点清理、残留 relay 接口启动恢复和 relay sync 失败回滚，但多出口路径当前仍属于实验能力，尚未承诺稳定性、自动恢复和长期兼容性。
 4. Windows 的 Wintun 接入仍未实现。
 5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
 
@@ -173,10 +174,13 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 22. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
 验证同一个节点先注册为 client，再改为 exit 并修改 node_name 后，无需删库即可重新注册。
 
-23. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+23. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
+验证 server 异常退出后，relay 接口残留或同名残留接口存在时，重启能否自动清理并恢复 relay 服务。
+
+24. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
 当前多出口架构设计文档。
 
-24. [configs/real-env](configs/real-env)
+25. [configs/real-env](configs/real-env)
 真实环境配置样例目录。
 
 ## 控制面 API
@@ -208,13 +212,16 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 2. `POST /api/v1/nodes/{node_id}/heartbeat`
 节点心跳与配置版本同步。
 
-3. `GET /api/v1/config/current`
+3. `DELETE /api/v1/nodes/{node_id}`
+节点主动注销；服务端会删除节点记录、清理相关出口选择，并释放该节点占用的 bootstrap token。
+
+4. `GET /api/v1/config/current`
 拉取当前节点有效配置，支持携带 `version` 做版本比较。
 
-4. `POST /api/v1/exit-node/select`
+5. `POST /api/v1/exit-node/select`
 设置或取消当前节点的出口节点。
 
-5. `GET /health`
+6. `GET /health`
 服务端健康检查。
 
 当前认证方式为一个非常轻量的一期实现：
@@ -315,9 +322,11 @@ go run ./cmd/easytunnel agent up -config client.yaml
 2. 读取或生成私钥
 3. 计算公钥
 4. 首次注册或恢复已有节点身份
-5. 如配置了 `preferred_exit_node`，尝试把目标出口节点同步到控制面
-6. 拉取当前配置并应用到本机
-7. 周期性发送心跳，并上报当前 tunnel readiness
+5. 当本地 `node_name`、`role`、`platform` 等注册身份发生变化时，先注销旧节点，再重新注册
+6. 如果服务端已因超时清理忘记当前节点，自动清空本地注册身份并重新注册
+7. 如配置了 `preferred_exit_node`，尝试把目标出口节点同步到控制面
+8. 拉取当前配置并应用到本机
+9. 周期性发送心跳，并上报当前 tunnel readiness
 
 当服务端配置提供 `relay_public_key` 时，agent 还会尝试：
 
@@ -353,12 +362,12 @@ go run ./cmd/easytunnel agent up -config client.yaml
 
 1. 控制面当前使用 HTTP，尚未接入 TLS。
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
-3. 当前已经具备最小默认路由切换与 relay 保底路由基础，但还没有完成更稳健的回滚与恢复。
+3. 当前已经具备最小默认路由切换、relay 保底路由、节点主动注销、stale node 自动清理，以及服务端 relay sync 内存态回滚基础，但还没有完成更稳健的全链路恢复。
 4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，但 nftables 兼容、shutdown 全链路回滚和持久化恢复仍未完成。
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
 
 ## 出口节点脚本
 
@@ -447,6 +456,23 @@ sudo bash scripts/exit-recovery-lab.sh
 sudo bash scripts/node-reregister-lab.sh
 ```
 
+仓库还提供一个 server relay 重启残留恢复验证脚本：[scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 启动单机控制面和一个 client，先让 server 创建 relay 接口并写入最小 peer 状态。
+2. 直接杀掉 server，模拟异常退出。
+3. 如果异常退出后 relay 接口确实残留，则直接使用该残留现场；如果当前内核/环境没有留下残留接口，则额外创建一个同名 dummy 接口模拟残留冲突。
+4. 用同一个数据库和 relay 私钥重启 server。
+5. 验证 server 会自动清理同名残留接口，并恢复 relay 服务监听。
+6. 重启 client，验证控制面和 relay 在恢复后继续可用。
+
+运行方式：
+
+```bash
+sudo bash scripts/server-relay-restart-lab.sh
+```
+
 ## 开发路线
 
 按当前实施进度，工作可以分为六个切片；其中前四个切片已经完成或基本打通，后两个切片仍主要处于待实现状态：
@@ -497,7 +523,8 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 
 下面按当前实际实施顺序排列，而不是按最初拆分顺序排列。
 
-- [ ] 继续完善服务端 WireGuard 中继面的异常恢复与清理回滚
+- [x] 服务端 WireGuard 中继面的异常恢复与清理回滚已阶段性完成
+	当前已补上启动前 stale 节点清理、残留 relay 接口清理后重试、relay 地址设置失败时的 peer 回滚、relay sync 失败时的 runtime 快照回滚，以及 forwarding ownership 启动/关闭路径的故障注入测试；并增加了单机 server 重启残留现场实验脚本。该方向先按阶段性完成收口，暂不继续扩散设备状态接管等后续增强。
 - [ ] 继续收敛当前多出口 direct-tunnel 实现的命名、恢复逻辑和兼容层边界
 - [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
 - [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据

@@ -9,6 +9,11 @@ import (
 )
 
 func (m *ExitTunnelPool) Sync(ctx context.Context, overlay *OverlayRelayManager) error {
+	return m.syncWithPeerApply(ctx, overlay, m.applyDesiredState)
+}
+
+func (m *ExitTunnelPool) syncWithPeerApply(ctx context.Context, overlay *OverlayRelayManager, applyFn func(context.Context, *OverlayRelayManager, []wg.PeerConfig) error) error {
+	previousState := m.snapshotState()
 	if err := m.store.normalizeInvalidExitSelections(); err != nil {
 		return fmt.Errorf("normalize invalid exit selections: %w", err)
 	}
@@ -19,10 +24,15 @@ func (m *ExitTunnelPool) Sync(ctx context.Context, overlay *OverlayRelayManager)
 	m.syncTunnelRuntimes(plans)
 	peers, err := m.store.RelayBasePeers()
 	if err != nil {
+		m.restoreState(previousState)
 		return fmt.Errorf("load relay peers: %w", err)
 	}
 	m.markTunnelRuntimesReady()
-	return m.applyDesiredState(ctx, overlay, relayPeerConfigs(peers))
+	if err := applyFn(ctx, overlay, relayPeerConfigs(peers)); err != nil {
+		m.restoreState(previousState)
+		return err
+	}
+	return nil
 }
 
 func relayPeerConfigs(peers []RelayPeer) []wg.PeerConfig {
@@ -147,6 +157,27 @@ func (m *ExitTunnelPool) closeAllTunnelRuntimes() {
 	}
 }
 
+type exitTunnelPoolState struct {
+	runtimes   map[string]*ExitTunnelRuntime
+	mode       string
+	modeReason string
+}
+
+func (m *ExitTunnelPool) snapshotState() exitTunnelPoolState {
+	return exitTunnelPoolState{
+		runtimes:   cloneExitTunnelRuntimes(m.runtimes),
+		mode:       m.mode,
+		modeReason: m.modeReason,
+	}
+}
+
+func (m *ExitTunnelPool) restoreState(state exitTunnelPoolState) {
+	m.closeAllTunnelRuntimes()
+	m.runtimes = cloneExitTunnelRuntimes(state.runtimes)
+	m.mode = state.mode
+	m.modeReason = state.modeReason
+}
+
 func (m *ExitTunnelPool) applyDesiredState(ctx context.Context, overlay *OverlayRelayManager, wgPeers []wg.PeerConfig) error {
 	previousPeers := clonePeerConfigs(overlay.appliedPeers)
 	if err := overlay.applyPeerConfig(wgPeers); err != nil {
@@ -199,5 +230,27 @@ func cloneExitTunnelClients(clients []ExitTunnelClient) []ExitTunnelClient {
 	}
 	cloned := make([]ExitTunnelClient, len(clients))
 	copy(cloned, clients)
+	return cloned
+}
+
+func cloneExitTunnelRuntimes(runtimes map[string]*ExitTunnelRuntime) map[string]*ExitTunnelRuntime {
+	if len(runtimes) == 0 {
+		return make(map[string]*ExitTunnelRuntime)
+	}
+	cloned := make(map[string]*ExitTunnelRuntime, len(runtimes))
+	for key, runtime := range runtimes {
+		if runtime == nil {
+			cloned[key] = nil
+			continue
+		}
+		copyRuntime := &ExitTunnelRuntime{
+			ExitNodeID:        runtime.ExitNodeID,
+			ExitNodeVirtualIP: runtime.ExitNodeVirtualIP,
+			AttachedClients:   cloneExitTunnelClients(runtime.AttachedClients),
+			Phase:             runtime.Phase,
+			LastError:         runtime.LastError,
+		}
+		cloned[key] = copyRuntime
+	}
 	return cloned
 }

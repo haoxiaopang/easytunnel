@@ -40,9 +40,14 @@ type OverlayRelayManager struct {
 	cfg               *config.ServerConfig
 	network           platform.NetworkManager
 	privateKey        string
-	device            *wg.Device
+	device            relayDevice
 	appliedPeers      []wg.PeerConfig
 	forwardingManaged bool
+}
+
+type relayDevice interface {
+	ApplyConfig(wg.Config) error
+	Close() error
 }
 
 type ExitTunnelPool struct {
@@ -91,6 +96,11 @@ func (m *RelayManager) Start(ctx context.Context) error {
 
 	if m.closed {
 		return fmt.Errorf("relay manager is closed")
+	}
+	if removed, err := m.store.PruneExpiredNodes(); err != nil {
+		return fmt.Errorf("prune expired nodes before relay start: %w", err)
+	} else if removed > 0 {
+		log.Printf("relay start pruned %d expired nodes before initial sync", removed)
 	}
 	if err := m.overlay.Start(ctx); err != nil {
 		rollbackErr := m.rollbackStartLocked(ctx)

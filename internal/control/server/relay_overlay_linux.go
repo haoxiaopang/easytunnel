@@ -6,8 +6,17 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 
 	"easytunnel/internal/wg"
+
+	"github.com/vishvananda/netlink"
+)
+
+var (
+	newRelayWGDevice      = func(cfg wg.Config) (relayDevice, error) { return wg.New(cfg) }
+	lookupRelayLinkByName = netlink.LinkByName
+	deleteRelayLink       = netlink.LinkDel
 )
 
 func (m *OverlayRelayManager) Start(ctx context.Context) error {
@@ -41,13 +50,23 @@ func (m *OverlayRelayManager) EnsureDevice(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	device, err := wg.New(wg.Config{
+	deviceCfg := wg.Config{
 		InterfaceName: m.cfg.RelayInterfaceName,
 		PrivateKey:    m.privateKey,
 		ListenPort:    listenPort,
-	})
+	}
+	device, err := newRelayWGDevice(deviceCfg)
 	if err != nil {
-		return fmt.Errorf("create relay wireguard device: %w", err)
+		if !isRelayDeviceExistsError(err) && !relayLinkPresent(m.cfg.RelayInterfaceName) {
+			return fmt.Errorf("create relay wireguard device: %w", err)
+		}
+		if cleanupErr := cleanupResidualRelayLink(m.cfg.RelayInterfaceName); cleanupErr != nil {
+			return fmt.Errorf("create relay wireguard device: %w (cleanup residual relay interface failed: %v)", err, cleanupErr)
+		}
+		device, err = newRelayWGDevice(deviceCfg)
+		if err != nil {
+			return fmt.Errorf("create relay wireguard device after cleanup: %w", err)
+		}
 	}
 	m.device = device
 	if err := m.setRelayAddress(ctx); err != nil {
@@ -56,6 +75,41 @@ func (m *OverlayRelayManager) EnsureDevice(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func cleanupResidualRelayLink(ifName string) error {
+	link, err := lookupRelayLinkByName(ifName)
+	if err != nil {
+		if isRelayLinkNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("lookup residual relay interface %q: %w", ifName, err)
+	}
+	if err := deleteRelayLink(link); err != nil && !isRelayLinkNotFound(err) {
+		return fmt.Errorf("delete residual relay interface %q: %w", ifName, err)
+	}
+	return nil
+}
+
+func relayLinkPresent(ifName string) bool {
+	_, err := lookupRelayLinkByName(ifName)
+	return err == nil
+}
+
+func isRelayDeviceExistsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "file exists") || strings.Contains(message, "already exists")
+}
+
+func isRelayLinkNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "not found") || strings.Contains(message, "no such device") || strings.Contains(message, "link not found")
 }
 
 func (m *OverlayRelayManager) RollbackStart(ctx context.Context) error {
