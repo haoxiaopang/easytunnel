@@ -90,6 +90,19 @@ func runAgent(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runner.Run(ctx)
+	case "status":
+		fs := flag.NewFlagSet("agent status", flag.ContinueOnError)
+		configPath := fs.String("config", "client.yaml", "path to client config")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+
+		report, err := agent.LoadStatus(*configPath)
+		if err != nil {
+			return err
+		}
+		fmt.Print(report.FormatText())
+		return nil
 	default:
 		return fmt.Errorf("unknown agent subcommand %q", args[0])
 	}
@@ -109,4 +122,5 @@ func runGenKey() error {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: easytunnel <server|agent|genkey> [args]")
+	fmt.Fprintln(os.Stderr, "       easytunnel agent <up|status> [args]")
 }

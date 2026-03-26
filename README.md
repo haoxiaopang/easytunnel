@@ -46,7 +46,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 已完成的部分：
 
 1. Go 模块和基础工程结构已经建立。
-2. CLI 入口已经建立，包含 `server`、`agent up`、`genkey` 子命令。
+2. CLI 入口已经建立，包含 `server`、`agent up`、`agent status`、`genkey` 子命令。
 3. 服务端配置和客户端配置解析已经实现。
 4. 节点、注册、心跳、配置同步、出口节点切换等核心数据模型已经定义。
 5. SQLite 持久化已经接入，支持节点注册、心跳状态、配置版本和出口节点选择。
@@ -112,7 +112,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 当前仓库的主要目录和职责如下：
 
 1. [cmd/easytunnel/main.go](cmd/easytunnel/main.go)
-CLI 入口，负责 `server`、`agent up`、`genkey` 等子命令分发。
+CLI 入口，负责 `server`、`agent up`、`agent status`、`genkey` 等子命令分发。
 
 2. [internal/agent/agent.go](internal/agent/agent.go)
 agent 主流程，负责注册、拉配置、心跳、本地状态保存，以及 overlay WireGuard、selected-exit tunnel、DNS、exit NAT/FORWARD 的应用与回滚。
@@ -319,6 +319,14 @@ go run ./cmd/easytunnel server -config server.yaml
 go run ./cmd/easytunnel agent up -config client.yaml
 ```
 
+### 7. 查看本地节点状态
+
+```bash
+go run ./cmd/easytunnel agent status -config client.yaml
+```
+
+这个命令只读取本地配置和 state 文件，不依赖控制面在线；适合排查当前节点已注册身份、最近一次收到/应用的配置版本、selected exit、以及 route/DNS/exit service 恢复快照是否仍有残留。
+
 当前 agent 会执行这些动作：
 
 1. 加载本地 state
@@ -513,7 +521,7 @@ sudo bash scripts/server-relay-restart-lab.sh
 Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖网互通；当前仍未开始实际数据面实现。
 
 6. Slice F
-稳定性收尾，补控制面退避重试、shutdown 清理、重启恢复、更完整的故障回滚与测试体系；当前只完成了其中一部分基础回滚和验证脚本。
+稳定性收尾，补 shutdown 清理、重启恢复、更完整的故障回滚与测试体系；当前只完成了其中一部分基础回滚和验证脚本。
 
 ## Todo List
 
@@ -551,12 +559,8 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 	当前 agent 已把 DNS、路由、selected-exit tunnel、hosted-exit tunnel、overlay TUN、FORWARD/NAT 与 forwarding 纳入统一 cleanupRuntime 路径，既覆盖正常 shutdown，也覆盖基于本地 state 的启动恢复清理；路由快照在清空后不再保留空壳元数据。
 - [x] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
 	当前本地 state 已新增 DNS snapshot，并继续持久化 exit 服务恢复信息；agent 启动时会在存在 route snapshot、exit service snapshot 或 DNS snapshot 时触发恢复清理。
-- [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑
-- [ ] 将控制面现有节点状态枚举和心跳时间戳落实为状态老化逻辑，区分 healthy、unhealthy、stale
-- [ ] 在控制面当前全局递增 `config_version` 基础上补充更完整的配置版本和变更原因记录
-- [ ] 补充服务端和客户端单元测试
-- [ ] 补充控制面 API 的集成测试
-- [ ] 实现 `status` 或类似调试命令，方便查看本地节点状态
+- [x] 实现 `status` 或类似调试命令，方便查看本地节点状态
+	当前已提供 `agent status -config client.yaml`，直接读取本地配置和 state 文件，输出节点身份、配置版本、selected exit，以及 route/DNS/exit service 恢复快照摘要；该命令不依赖控制面在线。
 - [ ] 实现 `agent down` 命令，支持主动下线和清理本地网络状态
 - [ ] 实现 Windows 平台具体网络层，而不是当前的占位平台接口
 - [ ] 接入 Wintun，实现 Windows 普通客户端接入
@@ -565,6 +569,10 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 - [ ] 补充 Windows 客户端验证清单
 - [ ] 支持 Linux 上以 systemd 方式运行
 - [ ] 支持 Windows 上以 service 方式运行
+- [ ] 将控制面现有节点状态枚举和心跳时间戳落实为状态老化逻辑，区分 healthy、unhealthy、stale
+- [ ] 在控制面当前全局递增 `config_version` 基础上补充更完整的配置版本和变更原因记录
+- [ ] 补充服务端和客户端单元测试
+- [ ] 补充控制面 API 的集成测试
 - [ ] 兼容 Linux 的 iptables 和 nftables 两种环境
 - [ ] 为服务端增加 TLS 支持，避免明文 HTTP
 - [ ] 为客户端增加更严格的服务端身份校验和配置完整性校验
