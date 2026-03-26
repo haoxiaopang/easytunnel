@@ -74,6 +74,8 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 	}
+	pruneTicker := time.NewTicker(s.pruneInterval())
+	defer pruneTicker.Stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -83,21 +85,45 @@ func (s *Server) Run(ctx context.Context) error {
 		close(errCh)
 	}()
 
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := s.httpServer.Shutdown(shutdownCtx)
-		if closeErr := s.Close(); closeErr != nil && err == nil {
-			err = closeErr
+	for {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := s.httpServer.Shutdown(shutdownCtx)
+			if closeErr := s.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+			return err
+		case <-pruneTicker.C:
+			removed, err := s.store.PruneExpiredNodes()
+			if err != nil {
+				log.Printf("prune expired nodes: %v", err)
+				continue
+			}
+			if removed > 0 && s.relay != nil {
+				if err := s.relay.Sync(context.Background()); err != nil {
+					log.Printf("relay sync after pruning expired nodes: %v", err)
+				}
+			}
+		case err := <-errCh:
+			if closeErr := s.Close(); closeErr != nil {
+				log.Printf("close server resources: %v", closeErr)
+			}
+			return err
 		}
-		return err
-	case err := <-errCh:
-		if closeErr := s.Close(); closeErr != nil {
-			log.Printf("close server resources: %v", closeErr)
-		}
-		return err
 	}
+}
+
+func (s *Server) pruneInterval() time.Duration {
+	interval := s.cfg.HeartbeatTimeout / 2
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	return interval
 }
 
 func (s *Server) Close() error {
@@ -156,6 +182,26 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		nodeID := parts[0]
+		if err := s.authenticate(r, nodeID); err != nil {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		removed, err := s.store.UnregisterNode(nodeID)
+		if err != nil {
+			writeError(w, statusCodeForControlError(err), err.Error())
+			return
+		}
+		if removed && s.relay != nil {
+			if err := s.relay.Sync(r.Context()); err != nil {
+				writeError(w, statusCodeForControlError(err), err.Error())
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if len(parts) != 2 || parts[1] != "heartbeat" {
 		writeError(w, http.StatusNotFound, "not found")
 		return

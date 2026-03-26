@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"easytunnel/internal/config"
@@ -83,6 +84,7 @@ func (s *Store) initSchema() error {
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
+	bootstrap_token TEXT NOT NULL DEFAULT '',
   platform TEXT NOT NULL,
   role TEXT NOT NULL,
   wg_public_key TEXT NOT NULL,
@@ -118,6 +120,9 @@ CREATE TABLE IF NOT EXISTS metadata (
 
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("create schema: %w", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE nodes ADD COLUMN bootstrap_token TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		return fmt.Errorf("migrate nodes.bootstrap_token: %w", err)
 	}
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO metadata(key, value) VALUES ('config_version', '1')`); err != nil {
 		return fmt.Errorf("init metadata: %w", err)
@@ -156,6 +161,9 @@ func (s *Store) RegisterNode(req model.RegisterRequest) (*model.RegisterResponse
 		return nil, err
 	}
 	defer tx.Rollback()
+	if _, err := s.pruneExpiredNodesTx(tx, time.Now().Add(-s.cfg.HeartbeatTimeout).Unix()); err != nil {
+		return nil, err
+	}
 
 	var consumed int
 	err = tx.QueryRow(`SELECT consumed FROM bootstrap_tokens WHERE token = ?`, req.BootstrapToken).Scan(&consumed)
@@ -197,9 +205,9 @@ func (s *Store) RegisterNode(req model.RegisterRequest) (*model.RegisterResponse
 	}
 
 	_, err = tx.Exec(`
-INSERT INTO nodes(id, name, platform, role, wg_public_key, virtual_ip, status, advertise_exit_node, auth_token, created_at, last_heartbeat_at, last_config_version)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`, nodeID, req.NodeName, string(req.Platform), string(req.Role), req.WireGuardPublicKey, virtualIP, string(model.StatusRegistered), boolToInt(req.AdvertiseExitNode), authToken, now, now, configVersion)
+INSERT INTO nodes(id, name, bootstrap_token, platform, role, wg_public_key, virtual_ip, status, advertise_exit_node, auth_token, created_at, last_heartbeat_at, last_config_version)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, nodeID, req.NodeName, req.BootstrapToken, string(req.Platform), string(req.Role), req.WireGuardPublicKey, virtualIP, string(model.StatusRegistered), boolToInt(req.AdvertiseExitNode), authToken, now, now, configVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +228,52 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RelayVirtualIP: s.cfg.RelayVirtualIP,
 		ConfigVersion:  configVersion,
 	}, nil
+}
+
+func (s *Store) UnregisterNode(nodeID string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	removed, err := s.deleteNodeTx(tx, nodeID)
+	if err != nil || !removed {
+		return removed, err
+	}
+	if _, err := s.bumpConfigVersion(tx); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) PruneExpiredNodes() (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	removed, err := s.pruneExpiredNodesTx(tx, time.Now().Add(-s.cfg.HeartbeatTimeout).Unix())
+	if err != nil {
+		return 0, err
+	}
+	if removed == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if _, err := s.bumpConfigVersion(tx); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 func (s *Store) AuthenticateNode(nodeID, token string) (bool, error) {
@@ -702,4 +756,58 @@ func hostCIDRFromEndpoint(endpoint string) string {
 		return fmt.Sprintf("%s/32", ip.String())
 	}
 	return fmt.Sprintf("%s/128", ip.String())
+}
+
+func (s *Store) pruneExpiredNodesTx(tx *sql.Tx, staleBefore int64) (int, error) {
+	rows, err := tx.Query(`SELECT id FROM nodes WHERE last_heartbeat_at < ?`, staleBefore)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	var nodeIDs []string
+	for rows.Next() {
+		var nodeID string
+		if err := rows.Scan(&nodeID); err != nil {
+			return 0, err
+		}
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, nodeID := range nodeIDs {
+		deleted, err := s.deleteNodeTx(tx, nodeID)
+		if err != nil {
+			return removed, err
+		}
+		if deleted {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+func (s *Store) deleteNodeTx(tx *sql.Tx, nodeID string) (bool, error) {
+	var bootstrapToken string
+	err := tx.QueryRow(`SELECT bootstrap_token FROM nodes WHERE id = ?`, nodeID).Scan(&bootstrapToken)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM exit_node_selections WHERE client_node_id = ? OR exit_node_id = ?`, nodeID, nodeID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM nodes WHERE id = ?`, nodeID); err != nil {
+		return false, err
+	}
+	if bootstrapToken != "" {
+		if _, err := tx.Exec(`UPDATE bootstrap_tokens SET consumed = 0 WHERE token = ?`, bootstrapToken); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }

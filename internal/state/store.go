@@ -15,6 +15,10 @@ type LocalState struct {
 	NodeID                    string                        `json:"node_id"`
 	AuthToken                 string                        `json:"auth_token"`
 	VirtualIP                 string                        `json:"virtual_ip"`
+	RegisteredNodeName        string                        `json:"registered_node_name,omitempty"`
+	RegisteredRole            string                        `json:"registered_role,omitempty"`
+	RegisteredPlatform        string                        `json:"registered_platform,omitempty"`
+	RegisteredAdvertiseExit   bool                          `json:"registered_advertise_exit,omitempty"`
 	LastReceivedConfigVersion int64                         `json:"last_received_config_version,omitempty"`
 	LastAppliedConfigVersion  int64                         `json:"last_applied_config_version"`
 	SelectedExitNodeID        string                        `json:"selected_exit_node_id,omitempty"`

@@ -170,10 +170,13 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 21. [scripts/exit-recovery-lab.sh](scripts/exit-recovery-lab.sh)
 验证 exit agent 异常退出后，启动恢复逻辑是否会清理残留 tunnel、FORWARD、NAT 和 forwarding 状态。
 
-22. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
+22. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
+验证同一个节点先注册为 client，再改为 exit 并修改 node_name 后，无需删库即可重新注册。
+
+23. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
 当前多出口架构设计文档。
 
-23. [configs/real-env](configs/real-env)
+24. [configs/real-env](configs/real-env)
 真实环境配置样例目录。
 
 ## 控制面 API
@@ -355,7 +358,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 exit agent 异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册。
 
 ## 出口节点脚本
 
@@ -425,6 +428,23 @@ sudo bash scripts/multi-exit-lab.sh
 
 ```bash
 sudo bash scripts/exit-recovery-lab.sh
+```
+
+仓库还提供一个节点重注册验证脚本：[scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 启动单机控制面与一个 Linux namespace 中的单节点 agent。
+2. 先让这个节点以 `client` 身份和固定 bootstrap token 注册。
+3. 停掉 agent，验证正常退出会触发注销，并释放对应 bootstrap token。
+4. 复用同一个 state 文件、同一个私钥文件、同一个 bootstrap token，把配置改成新的 `node_name` 和 `exit` 角色后再次启动。
+5. 验证服务端数据库里只保留新的节点记录，且新的 `node_name`、`role=exit`、`advertise_exit_node=1` 都已经生效。
+6. 验证整个过程不需要手工删除数据库中的旧节点条目。
+
+运行方式：
+
+```bash
+sudo bash scripts/node-reregister-lab.sh
 ```
 
 ## 开发路线

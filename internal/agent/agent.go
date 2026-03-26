@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -69,6 +70,15 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
+		if localState != nil && localState.NodeID != "" {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := r.unregisterNode(shutdownCtx, localState); err != nil {
+				log.Printf("unregister node: %v", err)
+			} else {
+				clearRegistrationState(localState)
+			}
+		}
 		if err := r.routes.Apply(context.Background(), nil); err != nil {
 			log.Printf("remove managed routes: %v", err)
 		}
@@ -123,27 +133,21 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	localState.PrivateKeyPath = privateKeyPath
+	if registrationIdentityChanged(localState, r.cfg) {
+		log.Printf("registration identity changed, unregistering old node id=%s before re-register", localState.NodeID)
+		if err := r.unregisterNode(ctx, localState); err != nil && !controlclient.IsStatusError(err, http.StatusUnauthorized) && !controlclient.IsStatusError(err, http.StatusNotFound) {
+			return fmt.Errorf("unregister node before re-register: %w", err)
+		}
+		clearRegistrationState(localState)
+		if err := r.store.Save(localState); err != nil {
+			return err
+		}
+	}
 
 	log.Printf("agent starting: node=%s platform=%s role=%s", r.cfg.NodeName, r.cfg.Platform, r.cfg.Role)
 	if localState.NodeID == "" {
-		r.state = StateRegistering
-		registerResp, err := r.client.Register(ctx, model.RegisterRequest{
-			BootstrapToken:     r.cfg.BootstrapToken,
-			NodeName:           r.cfg.NodeName,
-			Platform:           model.Platform(r.cfg.Platform),
-			Role:               model.NodeRole(r.cfg.Role),
-			WireGuardPublicKey: publicKey,
-			AdvertiseExitNode:  r.cfg.Role == string(model.RoleExitNode),
-		})
-		if err != nil {
+		if err := r.registerNode(ctx, localState, publicKey); err != nil {
 			r.state = StateError
-			return err
-		}
-		localState.NodeID = registerResp.NodeID
-		localState.AuthToken = registerResp.AuthToken
-		localState.VirtualIP = registerResp.VirtualIP
-		localState.LastAppliedConfigVersion = registerResp.ConfigVersion
-		if err := r.store.Save(localState); err != nil {
 			return err
 		}
 	} else {
@@ -154,7 +158,20 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	configResp, changed, err := r.client.CurrentConfig(ctx, 0)
 	if err != nil {
-		return err
+		if controlclient.IsStatusError(err, http.StatusUnauthorized) {
+			clearRegistrationState(localState)
+			if saveErr := r.store.Save(localState); saveErr != nil {
+				return saveErr
+			}
+			if regErr := r.registerNode(ctx, localState, publicKey); regErr != nil {
+				return regErr
+			}
+			r.client.SetCredentials(localState.NodeID, localState.AuthToken)
+			configResp, changed, err = r.client.CurrentConfig(ctx, 0)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if changed {
 		configResp, err = r.syncPreferredExitNode(ctx, configResp)
@@ -173,6 +190,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 		localState.LastAppliedConfigVersion = configResp.Version
 		localState.SelectedExitNodeID = configResp.SelectedExitNodeID
+		persistRegistrationIdentity(localState, r.cfg)
 		if err := persistRuntimeState(r.store, localState, r); err != nil {
 			return err
 		}
@@ -198,6 +216,19 @@ func (r *Runner) Run(ctx context.Context) error {
 				SelectedExitNodeID: localState.SelectedExitNodeID,
 			})
 			if err != nil {
+				if controlclient.IsStatusError(err, http.StatusUnauthorized) {
+					clearRegistrationState(localState)
+					if saveErr := r.store.Save(localState); saveErr != nil {
+						return saveErr
+					}
+					if regErr := r.registerNode(ctx, localState, publicKey); regErr != nil {
+						log.Printf("re-register after unauthorized heartbeat failed: %v", regErr)
+						r.state = StateDisconnected
+						continue
+					}
+					r.client.SetCredentials(localState.NodeID, localState.AuthToken)
+					continue
+				}
 				r.state = StateDisconnected
 				log.Printf("heartbeat failed: %v", err)
 				continue
@@ -205,6 +236,18 @@ func (r *Runner) Run(ctx context.Context) error {
 			if hbResp.ConfigChanged {
 				cfgResp, changed, err := r.client.CurrentConfig(ctx, localState.LastAppliedConfigVersion)
 				if err != nil {
+					if controlclient.IsStatusError(err, http.StatusUnauthorized) {
+						clearRegistrationState(localState)
+						if saveErr := r.store.Save(localState); saveErr != nil {
+							return saveErr
+						}
+						if regErr := r.registerNode(ctx, localState, publicKey); regErr != nil {
+							log.Printf("re-register after unauthorized config refresh failed: %v", regErr)
+							continue
+						}
+						r.client.SetCredentials(localState.NodeID, localState.AuthToken)
+						continue
+					}
 					log.Printf("config refresh failed: %v", err)
 					continue
 				}
@@ -227,6 +270,7 @@ func (r *Runner) Run(ctx context.Context) error {
 					}
 					localState.LastAppliedConfigVersion = cfgResp.Version
 					localState.SelectedExitNodeID = cfgResp.SelectedExitNodeID
+					persistRegistrationIdentity(localState, r.cfg)
 					if err := persistRuntimeState(r.store, localState, r); err != nil {
 						return err
 					}
@@ -240,6 +284,91 @@ func (r *Runner) Run(ctx context.Context) error {
 			log.Printf("agent heartbeat ok config_version=%d", localState.LastAppliedConfigVersion)
 		}
 	}
+}
+
+func (r *Runner) registerNode(ctx context.Context, localState *state.LocalState, publicKey string) error {
+	r.state = StateRegistering
+	registerResp, err := r.client.Register(ctx, model.RegisterRequest{
+		BootstrapToken:     r.cfg.BootstrapToken,
+		NodeName:           r.cfg.NodeName,
+		Platform:           model.Platform(r.cfg.Platform),
+		Role:               model.NodeRole(r.cfg.Role),
+		WireGuardPublicKey: publicKey,
+		AdvertiseExitNode:  r.cfg.Role == string(model.RoleExitNode),
+	})
+	if err != nil {
+		return err
+	}
+	localState.NodeID = registerResp.NodeID
+	localState.AuthToken = registerResp.AuthToken
+	localState.VirtualIP = registerResp.VirtualIP
+	localState.LastAppliedConfigVersion = registerResp.ConfigVersion
+	persistRegistrationIdentity(localState, r.cfg)
+	return r.store.Save(localState)
+}
+
+func (r *Runner) unregisterNode(ctx context.Context, localState *state.LocalState) error {
+	if localState == nil || localState.NodeID == "" || localState.AuthToken == "" {
+		return nil
+	}
+	r.client.SetCredentials(localState.NodeID, localState.AuthToken)
+	err := r.client.Unregister(ctx)
+	if controlclient.IsStatusError(err, http.StatusUnauthorized) || controlclient.IsStatusError(err, http.StatusNotFound) {
+		return nil
+	}
+	return err
+}
+
+func registrationIdentityChanged(localState *state.LocalState, cfg *config.ClientConfig) bool {
+	if localState == nil || cfg == nil || localState.NodeID == "" {
+		return false
+	}
+	recordedName := strings.TrimSpace(localState.RegisteredNodeName)
+	recordedRole := strings.TrimSpace(localState.RegisteredRole)
+	recordedPlatform := strings.TrimSpace(localState.RegisteredPlatform)
+	recordedAdvertise := localState.RegisteredAdvertiseExit
+	if recordedName == "" && localState.LastReceivedConfig != nil {
+		recordedName = strings.TrimSpace(localState.LastReceivedConfig.Self.Name)
+		recordedRole = string(localState.LastReceivedConfig.Self.Role)
+		recordedPlatform = string(localState.LastReceivedConfig.Self.Platform)
+		recordedAdvertise = localState.LastReceivedConfig.Self.AdvertiseExitNode
+	}
+	if recordedName == "" && recordedRole == "" && recordedPlatform == "" {
+		return false
+	}
+	return recordedName != strings.TrimSpace(cfg.NodeName) ||
+		recordedRole != strings.TrimSpace(cfg.Role) ||
+		recordedPlatform != strings.TrimSpace(cfg.Platform) ||
+		recordedAdvertise != (cfg.Role == string(model.RoleExitNode))
+}
+
+func persistRegistrationIdentity(localState *state.LocalState, cfg *config.ClientConfig) {
+	if localState == nil || cfg == nil {
+		return
+	}
+	localState.RegisteredNodeName = strings.TrimSpace(cfg.NodeName)
+	localState.RegisteredRole = strings.TrimSpace(cfg.Role)
+	localState.RegisteredPlatform = strings.TrimSpace(cfg.Platform)
+	localState.RegisteredAdvertiseExit = cfg.Role == string(model.RoleExitNode)
+}
+
+func clearRegistrationState(localState *state.LocalState) {
+	if localState == nil {
+		return
+	}
+	localState.NodeID = ""
+	localState.AuthToken = ""
+	localState.VirtualIP = ""
+	localState.RegisteredNodeName = ""
+	localState.RegisteredRole = ""
+	localState.RegisteredPlatform = ""
+	localState.RegisteredAdvertiseExit = false
+	localState.LastReceivedConfigVersion = 0
+	localState.LastAppliedConfigVersion = 0
+	localState.SelectedExitNodeID = ""
+	localState.LastReceivedConfig = nil
+	localState.RouteSnapshot = nil
+	localState.ExitServiceSnapshot = nil
 }
 
 func persistReceivedConfig(store *state.Store, localState *state.LocalState, cfgResp *model.ConfigResponse) error {

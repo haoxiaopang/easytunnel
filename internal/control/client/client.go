@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,26 @@ type Client struct {
 	httpClient *http.Client
 	nodeID     string
 	authToken  string
+}
+
+type RequestError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *RequestError) Error() string {
+	if e == nil {
+		return "request failed"
+	}
+	if e.Message == "" {
+		return fmt.Sprintf("request failed: status=%d", e.StatusCode)
+	}
+	return fmt.Sprintf("request failed: status=%d: %s", e.StatusCode, e.Message)
+}
+
+func IsStatusError(err error, statusCode int) bool {
+	var requestErr *RequestError
+	return errors.As(err, &requestErr) && requestErr.StatusCode == statusCode
 }
 
 func New(baseURL string) *Client {
@@ -82,9 +103,9 @@ func (c *Client) CurrentConfig(ctx context.Context, version int64) (*model.Confi
 	if resp.StatusCode >= 300 {
 		message, readErr := readError(resp.Body)
 		if readErr != nil {
-			return nil, false, fmt.Errorf("config request failed: status=%d", resp.StatusCode)
+			return nil, false, &RequestError{StatusCode: resp.StatusCode}
 		}
-		return nil, false, fmt.Errorf("config request failed: %s", message)
+		return nil, false, &RequestError{StatusCode: resp.StatusCode, Message: message}
 	}
 
 	var payload model.ConfigResponse
@@ -100,6 +121,11 @@ func (c *Client) SelectExitNode(ctx context.Context, req model.ExitNodeSelection
 		return nil, err
 	}
 	return &resp, nil
+}
+
+func (c *Client) Unregister(ctx context.Context) error {
+	endpoint := path.Join("/api/v1/nodes", c.nodeID)
+	return c.doJSON(ctx, http.MethodDelete, endpoint, nil, nil, true)
 }
 
 func (c *Client) doJSON(ctx context.Context, method, relativePath string, requestBody any, responseBody any, auth bool) error {
@@ -128,9 +154,9 @@ func (c *Client) doJSON(ctx context.Context, method, relativePath string, reques
 	if resp.StatusCode >= 300 {
 		message, readErr := readError(resp.Body)
 		if readErr != nil {
-			return fmt.Errorf("request failed: status=%d", resp.StatusCode)
+			return &RequestError{StatusCode: resp.StatusCode}
 		}
-		return fmt.Errorf("request failed: %s", message)
+		return &RequestError{StatusCode: resp.StatusCode, Message: message}
 	}
 
 	if responseBody == nil {
