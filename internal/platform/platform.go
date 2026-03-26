@@ -70,6 +70,7 @@ type IPTunnelConfig struct {
 type NetworkManager interface {
 	Initialize(context.Context) error
 	CreateTUN(context.Context, TUNConfig) error
+	RemoveInterface(context.Context, string) error
 	SetInterfaceAddress(context.Context, string, net.IP, int) error
 	InstallRoute(context.Context, Route) error
 	RemoveRoute(context.Context, Route) error
@@ -90,8 +91,9 @@ type NetworkManager interface {
 
 type StubManager struct{}
 
-func (StubManager) Initialize(context.Context) error           { return nil }
-func (StubManager) CreateTUN(context.Context, TUNConfig) error { return fmt.Errorf("not implemented") }
+func (StubManager) Initialize(context.Context) error              { return nil }
+func (StubManager) CreateTUN(context.Context, TUNConfig) error    { return fmt.Errorf("not implemented") }
+func (StubManager) RemoveInterface(context.Context, string) error { return nil }
 func (StubManager) SetInterfaceAddress(context.Context, string, net.IP, int) error {
 	return fmt.Errorf("not implemented")
 }

@@ -400,6 +400,7 @@ type fakeRelayNetworkManager struct {
 
 func (f *fakeRelayNetworkManager) Initialize(context.Context) error                    { return nil }
 func (f *fakeRelayNetworkManager) CreateTUN(context.Context, platform.TUNConfig) error { return nil }
+func (f *fakeRelayNetworkManager) RemoveInterface(context.Context, string) error       { return nil }
 func (f *fakeRelayNetworkManager) SetInterfaceAddress(context.Context, string, net.IP, int) error {
 	return f.setInterfaceAddressErr
 }

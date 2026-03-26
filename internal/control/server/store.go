@@ -57,9 +57,16 @@ func OpenStore(cfg *config.ServerConfig) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set sqlite busy timeout: %w", err)
+	}
 
 	_, network, err := net.ParseCIDR(cfg.NetworkCIDR)
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("parse network cidr: %w", err)
 	}
 

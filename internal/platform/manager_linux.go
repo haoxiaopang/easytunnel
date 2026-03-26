@@ -31,6 +31,23 @@ func (m *linuxManager) CreateTUN(context.Context, TUNConfig) error {
 	return nil
 }
 
+func (m *linuxManager) RemoveInterface(_ context.Context, ifName string) error {
+	if strings.TrimSpace(ifName) == "" {
+		return nil
+	}
+	link, err := netlink.LinkByName(ifName)
+	if err != nil {
+		if isLinkNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("lookup interface %q: %w", ifName, err)
+	}
+	if err := netlink.LinkDel(link); err != nil && !isLinkNotFound(err) {
+		return fmt.Errorf("delete interface %q: %w", ifName, err)
+	}
+	return nil
+}
+
 func (m *linuxManager) SetInterfaceAddress(_ context.Context, ifName string, address net.IP, prefixLen int) error {
 	link, err := netlink.LinkByName(ifName)
 	if err != nil {

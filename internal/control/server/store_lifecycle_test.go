@@ -2,6 +2,7 @@ package server
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,6 +80,78 @@ func TestPruneExpiredNodesReleasesBootstrapToken(t *testing.T) {
 		WireGuardPublicKey: "pub-b",
 	}); err != nil {
 		t.Fatalf("register node after prune with same token: %v", err)
+	}
+}
+
+func TestConcurrentUnregisterNodeDoesNotHitSQLiteBusy(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	first, err := store.RegisterNode(model.RegisterRequest{
+		BootstrapToken:     "token-a",
+		NodeName:           "node-a",
+		Platform:           model.PlatformLinux,
+		Role:               model.RoleClient,
+		WireGuardPublicKey: "pub-a",
+	})
+	if err != nil {
+		t.Fatalf("register first node: %v", err)
+	}
+	second, err := store.RegisterNode(model.RegisterRequest{
+		BootstrapToken:     "token-b",
+		NodeName:           "node-b",
+		Platform:           model.PlatformLinux,
+		Role:               model.RoleExitNode,
+		WireGuardPublicKey: "pub-b",
+		AdvertiseExitNode:  true,
+	})
+	if err != nil {
+		t.Fatalf("register second node: %v", err)
+	}
+
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, nodeID := range []string{first.NodeID, second.NodeID} {
+		go func(id string) {
+			defer wg.Done()
+			removed, err := store.UnregisterNode(id)
+			if err != nil {
+				results <- err
+				return
+			}
+			if !removed {
+				results <- ErrNodeAlreadyExists
+				return
+			}
+			results <- nil
+		}(nodeID)
+	}
+	wg.Wait()
+	close(results)
+
+	for err := range results {
+		if err != nil {
+			t.Fatalf("concurrent unregister failed: %v", err)
+		}
+	}
+
+	var remaining int
+	if err := store.db.QueryRow(`SELECT count(*) FROM nodes`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining nodes: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected all nodes removed, got=%d", remaining)
+	}
+
+	for _, token := range []string{"token-a", "token-b"} {
+		var consumed int
+		if err := store.db.QueryRow(`SELECT consumed FROM bootstrap_tokens WHERE token = ?`, token).Scan(&consumed); err != nil {
+			t.Fatalf("query bootstrap token %s: %v", token, err)
+		}
+		if consumed != 0 {
+			t.Fatalf("expected bootstrap token %s released, got consumed=%d", token, consumed)
+		}
 	}
 }
 

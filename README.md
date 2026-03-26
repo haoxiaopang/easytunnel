@@ -69,11 +69,11 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 
 尚未完成的部分主要集中在真正的数据面和系统集成层：
 
-1. Linux 数据面目前已经具备最小可联调闭环，并补上了一层默认路由、FORWARD 规则和 NAT 的回滚与幂等保护，但仍未覆盖完整 shutdown 回滚、持久化恢复和更稳健的异常处理。
-2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径，但 shutdown 全链路回滚和持久化恢复仍未完成。
+1. Linux 数据面目前已经具备最小可联调闭环，并已把 shutdown 清理扩展到 DNS、路由、NAT、TUN 的统一反向回滚，以及启动阶段基于本地 state 的恢复清理；但更稳健的异常处理、平台覆盖和长期稳定性仍需继续补强。
+2. Linux 出口节点虽然已具备最小 forwarding、FORWARD 链规则、受控 NAT 和默认路由切换基础，且默认路由切换失败时已能回滚并恢复到保底路径；当前 shutdown/启动恢复已经覆盖 DNS、路由、hosted-exit tunnel、FORWARD、NAT 与 forwarding，但更完整的 system integration 仍未完成。
 3. 虽然 server 已具备最小 relay 配置能力，并继续补强了 stale 节点清理、残留 relay 接口启动恢复和 relay sync 失败回滚，但多出口路径当前仍属于实验能力，尚未承诺稳定性、自动恢复和长期兼容性。
 4. Windows 的 Wintun 接入仍未实现。
-5. 当前 DNS、服务化运行和稳定性补丁仍未完成。
+5. 当前服务化运行、更完整的 DNS 能力和稳定性补丁仍未完成。
 
 换句话说，当前项目已经完成“一期控制面骨架 + Linux 侧最小 relay/agent 数据面基础设施”，但还没有完成“一期可用组网”。
 
@@ -115,7 +115,7 @@ EasyTunnel 是一个简化版的 Tailscale 一期实现，目标是让位于不�
 CLI 入口，负责 `server`、`agent up`、`genkey` 等子命令分发。
 
 2. [internal/agent/agent.go](internal/agent/agent.go)
-agent 主流程，负责注册、拉配置、心跳、本地状态保存，以及 overlay WireGuard、selected-exit tunnel、exit NAT/FORWARD 的应用。
+agent 主流程，负责注册、拉配置、心跳、本地状态保存，以及 overlay WireGuard、selected-exit tunnel、DNS、exit NAT/FORWARD 的应用与回滚。
 
 3. [internal/config/config.go](internal/config/config.go)
 服务端和客户端配置解析与基础校验。
@@ -145,7 +145,7 @@ Linux 下的基础 overlay relay 设备管理。
 平台抽象接口。
 
 13. [internal/platform/manager_linux.go](internal/platform/manager_linux.go)
-Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding、FORWARD 规则治理、受控 iptables NAT 和 IP tunnel 生命周期管理。
+Linux 平台网络管理实现，当前包含接口地址设置、基础路由安装、IPv4 forwarding、FORWARD 规则治理、受控 iptables NAT、接口删除以及 IP tunnel 生命周期管理。
 
 14. [internal/platform/manager_default.go](internal/platform/manager_default.go)
 非 Linux 平台的占位实现。
@@ -154,7 +154,7 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 根据控制面返回的路由目标生成并安装系统路由，包含默认路由 fallback 与恢复逻辑。
 
 16. [internal/state/store.go](internal/state/store.go)
-本地状态持久化，包含最近收到的配置和路由快照。
+本地状态持久化，包含最近收到的配置、路由快照，以及 DNS 和 exit 服务恢复元数据。
 
 17. [internal/wg/device.go](internal/wg/device.go)
 对 wireguard-go 的最小封装，负责创建设备并按 UAPI 配置 peer。
@@ -171,10 +171,13 @@ Linux 平台网络管理实现，当前包含接口地址设置、基础路由�
 21. [scripts/exit-recovery-lab.sh](scripts/exit-recovery-lab.sh)
 验证 direct-tunnel 路径中 client 侧 selected-exit tunnel 与 exit 侧 hosted-exit tunnel 在异常退出后的启动恢复清理。
 
-22. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
+22. [scripts/shutdown-cleanup-lab.sh](scripts/shutdown-cleanup-lab.sh)
+验证正常 shutdown 路径下 client/exit 双侧 route、selected/hosted tunnel、overlay TUN、FORWARD/NAT、forwarding 与本地 state 清理。
+
+23. [scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
 验证同一个节点先注册为 client，再改为 exit 并修改 node_name 后，无需删库即可重新注册。
 
-23. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
+24. [scripts/server-relay-restart-lab.sh](scripts/server-relay-restart-lab.sh)
 验证 server 异常退出后，relay 接口残留或同名残留接口存在时，重启能否自动清理并恢复 relay 服务。
 
 24. [docs/relay-multi-exit-design.md](docs/relay-multi-exit-design.md)
@@ -354,7 +357,7 @@ go run ./cmd/easytunnel agent up -config client.yaml
 3. 根据已注册节点生成 peer `/32` allowed IP 配置
 4. 开启 IPv4 forwarding
 
-注意：这仍然不代表当前已经完成真实组网。现在缺的是 nftables 兼容、shutdown 全链路回滚、持久化恢复，以及 Windows 数据面。
+注意：这仍然不代表当前已经完成真实组网。现在缺的是 nftables 兼容、更完整的恢复与服务化集成，以及 Windows 数据面。
 
 ## 当前已知限制
 
@@ -363,11 +366,11 @@ go run ./cmd/easytunnel agent up -config client.yaml
 1. 控制面当前使用 HTTP，尚未接入 TLS。
 2. server 和 Linux agent 都已经开始真实创建 WireGuard 设备，因此运行需要 root 权限或等效的 `CAP_NET_ADMIN` 能力。
 3. 当前已经具备最小默认路由切换、relay 保底路由、节点主动注销、stale node 自动清理，以及服务端 relay sync 内存态回滚基础，但还没有完成更稳健的全链路恢复。
-4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，但 nftables 兼容、shutdown 全链路回滚和持久化恢复仍未完成。
+4. 当前 Linux exit 节点已经具备 forwarding 规则与 NAT 规则的最小治理，并补上了 shutdown/启动恢复阶段对 DNS、路由、NAT、TUN 的清理；但 nftables 兼容、更完整的 DNS 能力和长期恢复策略仍未完成。
 5. 单出口稳定路径已经验证通过；多出口路径也已经按“基础 overlay WG + client/exit 直连 IP tunnel”的实验模型跑通，但当前仍只应视为实验能力。
 6. 当前没有实现 Windows Wintun。
 7. 当前没有 systemd service 或 Windows service 集成。
-8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
+8. 当前没有完整的自动化测试；但仓库已经提供 Linux 单机实验脚本，其中 `scripts/exit-node-lab.sh` 可用于验证稳定的单出口真实 HTTP 出网路径，`scripts/multi-exit-lab.sh` 可用于验证当前多出口实验实现的端到端真实 HTTP 出网结果，`scripts/exit-recovery-lab.sh` 可用于验证 direct-tunnel 路径下 client/exit 双侧异常退出后的启动恢复清理，`scripts/shutdown-cleanup-lab.sh` 可用于验证正常 shutdown 路径下 client/exit 双侧 route、TUN、FORWARD/NAT 与本地 state 清理，`scripts/node-reregister-lab.sh` 可用于验证 node 身份变更后的无需删库重注册，`scripts/server-relay-restart-lab.sh` 可用于验证 server relay 残留接口恢复。
 
 ## 出口节点脚本
 
@@ -439,6 +442,23 @@ sudo bash scripts/multi-exit-lab.sh
 sudo bash scripts/exit-recovery-lab.sh
 ```
 
+仓库还提供一个正常 shutdown 清理验证脚本：[scripts/shutdown-cleanup-lab.sh](scripts/shutdown-cleanup-lab.sh)
+
+这个脚本会在一台 Linux 主机上完成下面这些动作：
+
+1. 先建立单出口真实出网路径，并确认 client 与 exit 两侧都已经写出运行时恢复快照。
+2. 向 client agent 和 exit agent 发送 `SIGTERM`，触发正常 shutdown 路径。
+3. 验证 client 侧 selected-exit tunnel、overlay TUN 与默认路由切换已被清理。
+4. 验证 exit 侧 hosted-exit tunnel、overlay TUN、FORWARD、NAT 与 `ip_forward` 已恢复到启动前状态。
+5. 验证 client 和 exit 两侧本地 state 中的 `route_snapshot`、`exit_service_snapshot`、`dns_snapshot` 都已被清空。
+6. 验证服务端数据库中的节点记录已因正常注销而被删除。
+
+运行方式：
+
+```bash
+sudo bash scripts/shutdown-cleanup-lab.sh
+```
+
 仓库还提供一个节点重注册验证脚本：[scripts/node-reregister-lab.sh](scripts/node-reregister-lab.sh)
 
 这个脚本会在一台 Linux 主机上完成下面这些动作：
@@ -487,7 +507,7 @@ sudo bash scripts/server-relay-restart-lab.sh
 已完成 Linux 客户端最小闭环，包含 WireGuard 设备、虚拟 IP、覆盖网互通、基础路由应用和控制面重配置状态流转。
 
 4. Slice D
-已基本打通 Linux 出口节点能力，包含 forwarding、FORWARD 规则治理、受控 NAT、默认路由切换与回滚，以及真实出网验证；后续仍需补 nftables 兼容、shutdown 全链路回滚和更完整恢复能力。
+已基本打通 Linux 出口节点能力，包含 forwarding、FORWARD 规则治理、受控 NAT、默认路由切换与回滚，以及 shutdown/启动恢复阶段对 DNS、路由、NAT、TUN 的统一清理和真实出网验证；后续仍需补 nftables 兼容和更完整恢复能力。
 
 5. Slice E
 Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖网互通；当前仍未开始实际数据面实现。
@@ -527,8 +547,10 @@ Windows 普通客户端接入，目标是完成 Wintun、路由安装、覆盖�
 	当前已补上启动前 stale 节点清理、残留 relay 接口清理后重试、relay 地址设置失败时的 peer 回滚、relay sync 失败时的 runtime 快照回滚，以及 forwarding ownership 启动/关闭路径的故障注入测试；并增加了单机 server 重启残留现场实验脚本。该方向先按阶段性完成收口，暂不继续扩散设备状态接管等后续增强。
 - [x] 多出口 direct-tunnel 实现的命名、恢复逻辑和兼容层边界已阶段性完成
 	当前已将 selected-exit tunnel 与 hosted-exit tunnel 的运行态、回滚和持久化快照拆分，并保留对旧 combined tunnel state 的兼容读取；agent 内部的 direct-tunnel 旧命名也已收敛到 selected/hosted tunnel 语义，并补上了 client/exit 双侧异常恢复实验脚本验证。该方向先按阶段性完成收口，暂不继续扩散持久化兼容层历史命名等后续增强。
-- [ ] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
-- [ ] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
+- [x] 将当前 shutdown 清理扩展为覆盖 DNS、路由、NAT、TUN 的完整反向回滚
+	当前 agent 已把 DNS、路由、selected-exit tunnel、hosted-exit tunnel、overlay TUN、FORWARD/NAT 与 forwarding 纳入统一 cleanupRuntime 路径，既覆盖正常 shutdown，也覆盖基于本地 state 的启动恢复清理；路由快照在清空后不再保留空壳元数据。
+- [x] 将本地 state 从当前仅保存路由快照扩展为可保存路由、NAT、DNS 的恢复元数据
+	当前本地 state 已新增 DNS snapshot，并继续持久化 exit 服务恢复信息；agent 启动时会在存在 route snapshot、exit service snapshot 或 DNS snapshot 时触发恢复清理。
 - [ ] 在当前 `disconnected` 基础上为 agent 增加控制面不可达时的退避重试逻辑
 - [ ] 将控制面现有节点状态枚举和心跳时间戳落实为状态老化逻辑，区分 healthy、unhealthy、stale
 - [ ] 在控制面当前全局递增 `config_version` 基础上补充更完整的配置版本和变更原因记录

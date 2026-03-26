@@ -24,8 +24,14 @@ type LocalState struct {
 	SelectedExitNodeID        string                        `json:"selected_exit_node_id,omitempty"`
 	PrivateKeyPath            string                        `json:"private_key_path,omitempty"`
 	LastReceivedConfig        *model.ConfigResponse         `json:"last_received_config,omitempty"`
+	DNSSnapshot               *PersistedDNSConfig           `json:"dns_snapshot,omitempty"`
 	RouteSnapshot             *route.PersistedSnapshot      `json:"route_snapshot,omitempty"`
 	ExitServiceSnapshot       *PersistedExitServiceSnapshot `json:"exit_service_snapshot,omitempty"`
+}
+
+type PersistedDNSConfig struct {
+	Mode    string   `json:"mode,omitempty"`
+	Servers []string `json:"servers,omitempty"`
 }
 
 type PersistedExitServiceSnapshot struct {

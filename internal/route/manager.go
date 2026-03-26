@@ -79,7 +79,7 @@ func (m *Manager) Snapshot() Snapshot {
 
 func (m *Manager) PersistedSnapshot() *PersistedSnapshot {
 	snapshot := m.Snapshot()
-	if snapshot.InterfaceName == "" && len(snapshot.AppliedRoutes) == 0 && snapshot.DefaultFallback == nil {
+	if len(snapshot.AppliedRoutes) == 0 && snapshot.DefaultFallback == nil {
 		return nil
 	}
 	persisted := &PersistedSnapshot{InterfaceName: snapshot.InterfaceName, ExitInterfaceName: snapshot.ExitInterfaceName}
@@ -102,7 +102,7 @@ func (m *Manager) PersistedSnapshot() *PersistedSnapshot {
 			persisted.DefaultFallback = &persistedRoute
 		}
 	}
-	if persisted.InterfaceName == "" && len(persisted.AppliedRoutes) == 0 && persisted.DefaultFallback == nil {
+	if len(persisted.AppliedRoutes) == 0 && persisted.DefaultFallback == nil {
 		return nil
 	}
 	return persisted
@@ -221,6 +221,8 @@ func (m *Manager) Restore(ctx context.Context, snapshot Snapshot) error {
 	}
 
 	m.ifName = snapshot.InterfaceName
+	m.exitIfName = snapshot.ExitInterfaceName
+	m.exitGateway = append(net.IP(nil), snapshot.ExitGateway...)
 	m.applied = cloneRoutes(snapshot.AppliedRoutes)
 	m.defaultFallback = cloneRoutePtr(snapshot.DefaultFallback)
 	m.recovery = nil
@@ -331,6 +333,10 @@ func (m *Manager) Apply(ctx context.Context, routes []model.RouteSpec) error {
 		m.defaultFallback = nil
 	}
 	m.applied = append(m.applied[:0], desired...)
+	if len(desired) == 0 {
+		m.exitIfName = ""
+		m.exitGateway = nil
+	}
 	m.recovery = nil
 	return nil
 }

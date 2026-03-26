@@ -43,6 +43,7 @@ type Runner struct {
 	state                     State
 	lastConf                  *model.ConfigResponse
 	tunnelReady               bool
+	dnsConfig                 *platform.DNSConfig
 	selectedExitTunnelConfigs []platform.IPTunnelConfig
 	forwardRuleConfigs        []platform.ForwardRuleConfig
 	hostedExitTunnelConfigs   []platform.IPTunnelConfig
@@ -80,25 +81,13 @@ func (r *Runner) Run(ctx context.Context) error {
 				clearRegistrationState(localState)
 			}
 		}
-		if err := r.routes.Apply(context.Background(), nil); err != nil {
-			log.Printf("remove managed routes: %v", err)
-		}
-		if err := r.teardownSelectedExitTunnels(context.Background()); err != nil {
-			log.Printf("teardown selected exit tunnels: %v", err)
-		}
-		if err := r.teardownHostedExitServices(context.Background()); err != nil {
-			log.Printf("teardown hosted exit services: %v", err)
+		if err := r.cleanupRuntime(context.Background(), localState, false); err != nil {
+			log.Printf("shutdown cleanup: %v", err)
 		}
 		if localState != nil {
 			if err := persistRuntimeState(r.store, localState, r); err != nil {
 				log.Printf("save local state after route cleanup: %v", err)
 			}
-		}
-		if r.wgDevice != nil {
-			if err := r.wgDevice.Close(); err != nil {
-				log.Printf("close wireguard device: %v", err)
-			}
-			r.wgDevice = nil
 		}
 		if err := r.network.Close(); err != nil {
 			log.Printf("close network manager: %v", err)
@@ -116,15 +105,15 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.loadPersistedTunnelServiceSnapshotFromConfig(localState.ExitServiceSnapshot, localState.LastReceivedConfig); err != nil {
 		return fmt.Errorf("prepare tunnel service recovery: %w", err)
 	}
-	if localState.ExitServiceSnapshot != nil {
-		if err := r.teardownSelectedExitTunnels(ctx); err != nil {
-			return fmt.Errorf("teardown recovered selected exit tunnels: %w", err)
-		}
-		if err := r.teardownHostedExitServices(ctx); err != nil {
-			return fmt.Errorf("teardown recovered hosted exit services: %w", err)
+	if err := r.loadPersistedDNSConfig(localState.DNSSnapshot); err != nil {
+		return fmt.Errorf("prepare dns recovery: %w", err)
+	}
+	if localState.RouteSnapshot != nil || localState.ExitServiceSnapshot != nil || localState.DNSSnapshot != nil {
+		if err := r.cleanupRuntime(ctx, localState, true); err != nil {
+			return fmt.Errorf("cleanup recovered runtime state: %w", err)
 		}
 		if err := persistRuntimeState(r.store, localState, r); err != nil {
-			return fmt.Errorf("save local state after exit service cleanup: %w", err)
+			return fmt.Errorf("save local state after runtime cleanup: %w", err)
 		}
 	}
 	privateKeyPath := r.cfg.PrivateKeyPath
@@ -374,6 +363,7 @@ func clearRegistrationState(localState *state.LocalState) {
 	localState.LastAppliedConfigVersion = 0
 	localState.SelectedExitNodeID = ""
 	localState.LastReceivedConfig = nil
+	localState.DNSSnapshot = nil
 	localState.RouteSnapshot = nil
 	localState.ExitServiceSnapshot = nil
 }
@@ -392,8 +382,72 @@ func persistRuntimeState(store *state.Store, localState *state.LocalState, runne
 		return nil
 	}
 	localState.RouteSnapshot = runner.routes.PersistedSnapshot()
+	localState.DNSSnapshot = runner.persistedDNSConfig()
 	localState.ExitServiceSnapshot = runner.persistedTunnelServiceSnapshot()
 	return store.Save(localState)
+}
+
+func (r *Runner) cleanupRuntime(ctx context.Context, localState *state.LocalState, recovered bool) error {
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	recordErr(r.restoreManagedDNS(ctx))
+	recordErr(r.routes.Apply(ctx, nil))
+	recordErr(r.teardownSelectedExitTunnels(ctx))
+	recordErr(r.teardownHostedExitServices(ctx))
+	if recovered {
+		recordErr(r.removeRecoveredOverlayInterface(ctx, localState))
+	} else {
+		recordErr(r.teardownOverlayInterface(ctx, localState))
+	}
+	return firstErr
+}
+
+func (r *Runner) teardownOverlayInterface(ctx context.Context, localState *state.LocalState) error {
+	var firstErr error
+	if r.wgDevice != nil {
+		if err := r.wgDevice.Close(); err != nil {
+			firstErr = err
+		}
+		r.wgDevice = nil
+	}
+	ifName := overlayInterfaceName(localState, r.lastConf)
+	if err := r.network.RemoveInterface(ctx, ifName); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+func (r *Runner) removeRecoveredOverlayInterface(ctx context.Context, localState *state.LocalState) error {
+	if r.wgDevice != nil {
+		_ = r.wgDevice.Close()
+		r.wgDevice = nil
+	}
+	return r.network.RemoveInterface(ctx, overlayInterfaceName(localState, r.lastConf))
+}
+
+func overlayInterfaceName(localState *state.LocalState, cfgResp *model.ConfigResponse) string {
+	if cfgResp != nil {
+		if cfgResp.OverlayWireGuard != nil && strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName) != "" {
+			return strings.TrimSpace(cfgResp.OverlayWireGuard.InterfaceName)
+		}
+		if cfgResp.WireGuard != nil && strings.TrimSpace(cfgResp.WireGuard.InterfaceName) != "" {
+			return strings.TrimSpace(cfgResp.WireGuard.InterfaceName)
+		}
+	}
+	if localState != nil && localState.LastReceivedConfig != nil {
+		if localState.LastReceivedConfig.OverlayWireGuard != nil && strings.TrimSpace(localState.LastReceivedConfig.OverlayWireGuard.InterfaceName) != "" {
+			return strings.TrimSpace(localState.LastReceivedConfig.OverlayWireGuard.InterfaceName)
+		}
+		if localState.LastReceivedConfig.WireGuard != nil && strings.TrimSpace(localState.LastReceivedConfig.WireGuard.InterfaceName) != "" {
+			return strings.TrimSpace(localState.LastReceivedConfig.WireGuard.InterfaceName)
+		}
+	}
+	return defaultInterfaceName
 }
 
 func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *model.ConfigResponse) error {
@@ -402,6 +456,7 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 	}
 	previousRouteSnapshot := r.routes.Snapshot()
 	previousTunnelState := tunnelServiceSnapshot{
+		dnsConfig:                 cloneDNSConfig(r.dnsConfig),
 		selectedExitTunnelConfigs: cloneIPTunnelConfigs(r.selectedExitTunnelConfigs),
 		forwardRuleConfigs:        cloneForwardRuleConfigs(r.forwardRuleConfigs),
 		hostedExitTunnelConfigs:   cloneIPTunnelConfigs(r.hostedExitTunnelConfigs),
@@ -459,6 +514,13 @@ func (r *Runner) applyConfig(ctx context.Context, privateKey string, cfgResp *mo
 			return fmt.Errorf("configure hosted exit services: %w (rollback failed: %v)", err, rollbackErr)
 		}
 		return fmt.Errorf("configure hosted exit services: %w", err)
+	}
+	if err := r.applyManagedDNS(ctx, cfgResp); err != nil {
+		rollbackErr := r.rollbackApplyConfig(ctx, previousRouteSnapshot, previousTunnelState)
+		if rollbackErr != nil {
+			return fmt.Errorf("apply dns: %w (rollback failed: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("apply dns: %w", err)
 	}
 	return nil
 }
@@ -599,6 +661,7 @@ func (r *Runner) teardownSelectedExitTunnels(ctx context.Context) error {
 }
 
 type tunnelServiceSnapshot struct {
+	dnsConfig                 *platform.DNSConfig
 	selectedExitTunnelConfigs []platform.IPTunnelConfig
 	forwardRuleConfigs        []platform.ForwardRuleConfig
 	hostedExitTunnelConfigs   []platform.IPTunnelConfig
@@ -647,6 +710,16 @@ func (r *Runner) persistedTunnelServiceSnapshot() *state.PersistedExitServiceSna
 		}
 	}
 	return persisted
+}
+
+func (r *Runner) persistedDNSConfig() *state.PersistedDNSConfig {
+	if r.dnsConfig == nil {
+		return nil
+	}
+	if r.dnsConfig.Mode == platform.DNSModeLocal && len(r.dnsConfig.Servers) == 0 {
+		return nil
+	}
+	return &state.PersistedDNSConfig{Mode: string(r.dnsConfig.Mode), Servers: append([]string(nil), r.dnsConfig.Servers...)}
 }
 
 func (r *Runner) loadPersistedTunnelServiceSnapshot(snapshot *state.PersistedExitServiceSnapshot) error {
@@ -722,6 +795,82 @@ func (r *Runner) loadPersistedTunnelServiceSnapshotFromConfig(snapshot *state.Pe
 	}
 	r.forwardingManaged = snapshot.ForwardingManaged
 	return nil
+}
+
+func (r *Runner) loadPersistedDNSConfig(snapshot *state.PersistedDNSConfig) error {
+	r.dnsConfig = nil
+	if snapshot == nil {
+		return nil
+	}
+	mode := platform.DNSMode(strings.TrimSpace(snapshot.Mode))
+	if mode == "" {
+		mode = platform.DNSModeLocal
+	}
+	r.dnsConfig = &platform.DNSConfig{Mode: mode, Servers: append([]string(nil), snapshot.Servers...)}
+	return nil
+}
+
+func cloneDNSConfig(cfg *platform.DNSConfig) *platform.DNSConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &platform.DNSConfig{Mode: cfg.Mode, Servers: append([]string(nil), cfg.Servers...)}
+}
+
+func sameDNSConfig(left, right *platform.DNSConfig) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left.Mode != right.Mode || len(left.Servers) != len(right.Servers) {
+		return false
+	}
+	for index := range left.Servers {
+		if left.Servers[index] != right.Servers[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsConfigFromConfig(cfgResp *model.ConfigResponse) *platform.DNSConfig {
+	if cfgResp == nil {
+		return nil
+	}
+	mode := platform.DNSMode(strings.TrimSpace(cfgResp.DNSMode))
+	if mode == "" || mode == platform.DNSModeLocal {
+		return nil
+	}
+	return &platform.DNSConfig{Mode: mode, Servers: append([]string(nil), cfgResp.DNSServers...)}
+}
+
+func (r *Runner) applyManagedDNS(ctx context.Context, cfgResp *model.ConfigResponse) error {
+	desired := dnsConfigFromConfig(cfgResp)
+	if sameDNSConfig(r.dnsConfig, desired) {
+		return nil
+	}
+	if r.dnsConfig != nil {
+		if err := r.network.RestoreDNS(ctx); err != nil {
+			return err
+		}
+		r.dnsConfig = nil
+	}
+	if desired == nil {
+		return nil
+	}
+	if err := r.network.ApplyDNS(ctx, *desired); err != nil {
+		return err
+	}
+	r.dnsConfig = cloneDNSConfig(desired)
+	return nil
+}
+
+func (r *Runner) restoreManagedDNS(ctx context.Context) error {
+	if r.dnsConfig == nil {
+		return nil
+	}
+	err := r.network.RestoreDNS(ctx)
+	r.dnsConfig = nil
+	return err
 }
 
 func cloneForwardRuleConfigs(configs []platform.ForwardRuleConfig) []platform.ForwardRuleConfig {
@@ -855,8 +1004,20 @@ func cloneNATConfigs(configs []platform.NATConfig) []platform.NATConfig {
 
 func (r *Runner) rollbackApplyConfig(ctx context.Context, previousRouteSnapshot route.Snapshot, previousTunnelState tunnelServiceSnapshot) error {
 	var firstErr error
-	if err := r.rollbackTunnelServices(ctx, previousTunnelState); err != nil {
+	if err := r.restoreManagedDNS(ctx); err != nil {
 		firstErr = err
+	}
+	if previousTunnelState.dnsConfig != nil {
+		if err := r.network.ApplyDNS(ctx, *previousTunnelState.dnsConfig); err != nil && firstErr == nil {
+			firstErr = err
+		} else {
+			r.dnsConfig = cloneDNSConfig(previousTunnelState.dnsConfig)
+		}
+	}
+	if err := r.rollbackTunnelServices(ctx, previousTunnelState); err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	if err := r.routes.Restore(ctx, previousRouteSnapshot); err != nil && firstErr == nil {
 		firstErr = err
@@ -941,6 +1102,7 @@ func (r *Runner) rollbackTunnelServices(ctx context.Context, previous tunnelServ
 	r.hostedExitTunnelConfigs = cloneIPTunnelConfigs(previous.hostedExitTunnelConfigs)
 	r.natConfigs = cloneNATConfigs(previous.natConfigs)
 	r.forwardingManaged = previous.forwardingManaged
+	r.dnsConfig = cloneDNSConfig(previous.dnsConfig)
 	return firstErr
 }
 
