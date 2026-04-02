@@ -23,6 +23,7 @@ type Platform string
 const (
 	PlatformLinux   Platform = "linux"
 	PlatformWindows Platform = "windows"
+	PlatformAndroid Platform = "android"
 )
 
 type Node struct {

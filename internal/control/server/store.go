@@ -153,10 +153,10 @@ func (s *Store) RegisterNode(req model.RegisterRequest) (*model.RegisterResponse
 	if req.Role != model.RoleClient && req.Role != model.RoleExitNode {
 		return nil, ErrInvalidRole
 	}
-	if req.Platform != model.PlatformLinux && req.Platform != model.PlatformWindows {
+	if req.Platform != model.PlatformLinux && req.Platform != model.PlatformWindows && req.Platform != model.PlatformAndroid {
 		return nil, ErrInvalidPlatform
 	}
-	if req.Platform == model.PlatformWindows && (req.Role == model.RoleExitNode || req.AdvertiseExitNode) {
+	if (req.Platform == model.PlatformWindows || req.Platform == model.PlatformAndroid) && (req.Role == model.RoleExitNode || req.AdvertiseExitNode) {
 		return nil, ErrUnsupportedPlatformRole
 	}
 	if req.NodeName == "" || req.WireGuardPublicKey == "" {

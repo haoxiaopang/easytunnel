@@ -155,6 +155,42 @@ func TestConcurrentUnregisterNodeDoesNotHitSQLiteBusy(t *testing.T) {
 	}
 }
 
+func TestRegisterAndroidClientIsAllowed(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	registered, err := store.RegisterNode(model.RegisterRequest{
+		BootstrapToken:     "token-a",
+		NodeName:           "android-a",
+		Platform:           model.PlatformAndroid,
+		Role:               model.RoleClient,
+		WireGuardPublicKey: "pub-android-a",
+	})
+	if err != nil {
+		t.Fatalf("register android client: %v", err)
+	}
+	if registered == nil || registered.NodeID == "" {
+		t.Fatalf("expected android client registration response, got %+v", registered)
+	}
+}
+
+func TestRegisterAndroidExitNodeIsRejected(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	_, err := store.RegisterNode(model.RegisterRequest{
+		BootstrapToken:     "token-a",
+		NodeName:           "android-exit-a",
+		Platform:           model.PlatformAndroid,
+		Role:               model.RoleExitNode,
+		WireGuardPublicKey: "pub-android-exit-a",
+		AdvertiseExitNode:  true,
+	})
+	if err != ErrUnsupportedPlatformRole {
+		t.Fatalf("expected unsupported platform role error, got %v", err)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	store, err := OpenStore(&config.ServerConfig{

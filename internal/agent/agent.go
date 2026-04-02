@@ -72,6 +72,12 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
+		if err := r.network.Close(); err != nil {
+			log.Printf("close network manager: %v", err)
+		}
+	}()
+
+	defer func() {
 		if localState != nil && localState.NodeID != "" {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -88,9 +94,6 @@ func (r *Runner) Run(ctx context.Context) error {
 			if err := persistRuntimeState(r.store, localState, r); err != nil {
 				log.Printf("save local state after route cleanup: %v", err)
 			}
-		}
-		if err := r.network.Close(); err != nil {
-			log.Printf("close network manager: %v", err)
 		}
 	}()
 
